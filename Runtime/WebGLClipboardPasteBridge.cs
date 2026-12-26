@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -58,7 +59,8 @@ namespace Yvsim.WebGLInput
             int byteLength,
             int selectionAnchor,
             int selectionFocus,
-            int selectionAuthoritative);
+            int selectionAuthoritative,
+            int ownerId);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int NavigationCallback(int direction, int shift, int controlOrMeta);
@@ -88,6 +90,9 @@ namespace Yvsim.WebGLInput
 
         private static bool isRegistered;
         private static TextInputTarget activeInput;
+        private static readonly Dictionary<int, Component> BrowserInputOwners = new Dictionary<int, Component>();
+        private static readonly List<int> DestroyedBrowserInputOwners = new List<int>();
+        private static float nextOwnerCleanupTime;
         private static string lastSyncedText;
         private static int lastSyncedAnchor = -1;
         private static int lastSyncedFocus = -1;
@@ -124,6 +129,12 @@ namespace Yvsim.WebGLInput
 
         [DllImport("__Internal")]
         private static extern void YvsimWebGLInput_SetCopyText(byte[] utf8Bytes, int byteLength);
+
+        [DllImport("__Internal")]
+        private static extern void YvsimWebGLInput_SetTextInputOwner(int ownerId);
+
+        [DllImport("__Internal")]
+        private static extern void YvsimWebGLInput_ReleaseTextInputOwner(int ownerId);
 
         [DllImport("__Internal")]
         private static extern void YvsimWebGLInput_BeginTextInput(
@@ -200,6 +211,9 @@ namespace Yvsim.WebGLInput
         {
 #if UNITY_WEBGL && !UNITY_EDITOR
             isRegistered = false;
+            BrowserInputOwners.Clear();
+            DestroyedBrowserInputOwners.Clear();
+            nextOwnerCleanupTime = 0f;
             pointerReleaseRecoveryPending = false;
             pointerCancelRecoveryPending = false;
             pointerDownAnchorPending = false;
@@ -297,16 +311,26 @@ namespace Yvsim.WebGLInput
             int byteLength,
             int selectionAnchor,
             int selectionFocus,
-            int selectionAuthoritative)
+            int selectionAuthoritative,
+            int ownerId)
         {
             try
             {
                 string value = DecodeUtf8(utf8Bytes, byteLength);
-                ApplyBrowserTextInput(
-                    value,
-                    selectionAnchor,
-                    selectionFocus,
-                    selectionAuthoritative != 0);
+                Component owner;
+                if (!BrowserInputOwners.TryGetValue(ownerId, out owner) || owner == null)
+                {
+                    return;
+                }
+                if (activeInput != null && activeInput.Represents(owner))
+                {
+                    ApplyBrowserTextInput(value, selectionAnchor, selectionFocus, selectionAuthoritative != 0);
+                }
+                else
+                {
+                    // 浏览器原生 undo/redo 可以作用于失焦控件，必须写回历史所属组件。
+                    TryApplyBrowserTextInputToComponent(owner, value, selectionAnchor, selectionFocus, true);
+                }
             }
             catch (Exception exception)
             {
@@ -444,6 +468,23 @@ namespace Yvsim.WebGLInput
 
         internal static void UpdateBrowserTextInput()
         {
+            if (Time.realtimeSinceStartup >= nextOwnerCleanupTime)
+            {
+                nextOwnerCleanupTime = Time.realtimeSinceStartup + 1f;
+                DestroyedBrowserInputOwners.Clear();
+                foreach (KeyValuePair<int, Component> entry in BrowserInputOwners)
+                {
+                    if (entry.Value == null)
+                    {
+                        DestroyedBrowserInputOwners.Add(entry.Key);
+                    }
+                }
+                foreach (int ownerId in DestroyedBrowserInputOwners)
+                {
+                    YvsimWebGLInput_ReleaseTextInputOwner(ownerId);
+                    BrowserInputOwners.Remove(ownerId);
+                }
+            }
             TextInputTarget selectedInput;
             if (!TryResolveSelectedInput(out selectedInput) || !selectedInput.IsFocused)
             {
@@ -593,6 +634,9 @@ namespace Yvsim.WebGLInput
             byte[] utf8Bytes = StrictUtf8.GetBytes(text);
             if (begin)
             {
+                int ownerId = activeInput.Component.GetInstanceID();
+                BrowserInputOwners[ownerId] = activeInput.Component;
+                YvsimWebGLInput_SetTextInputOwner(ownerId);
                 YvsimWebGLInput_BeginTextInput(
                     utf8Bytes,
                     utf8Bytes.Length,
@@ -637,19 +681,8 @@ namespace Yvsim.WebGLInput
                 return;
             }
 
-            string appliedValue = activeInput.IsSingleLine ? RemoveLineBreaks(value) : value;
-            if (activeInput.Text != appliedValue)
-            {
-                activeInput.Text = appliedValue;
-            }
-
-            if (selectionAuthoritative)
-            {
-                int textLength = activeInput.Text.Length;
-                activeInput.SelectionAnchor = Mathf.Clamp(selectionAnchor, 0, textLength);
-                activeInput.SelectionFocus = Mathf.Clamp(selectionFocus, 0, textLength);
-            }
-            activeInput.RefreshLabel();
+            TryApplyBrowserTextInputToComponent(
+                activeInput.Component, value, selectionAnchor, selectionFocus, selectionAuthoritative);
 
             // 输入组件可能应用字符限制或验证规则，下一帧把实际接受值重新同步给浏览器。
             InvalidateSyncedSelection();
@@ -696,11 +729,16 @@ namespace Yvsim.WebGLInput
             if (activeInput != null)
             {
                 EndBrowserTextInput();
-                return;
             }
 
             RestoreOriginalCaretWidth();
             WebGLKeyboardCapture.Restore();
+            foreach (int ownerId in BrowserInputOwners.Keys)
+            {
+                YvsimWebGLInput_ReleaseTextInputOwner(ownerId);
+            }
+            BrowserInputOwners.Clear();
+            DestroyedBrowserInputOwners.Clear();
         }
 
         private static void ClearActiveInputState()
@@ -812,6 +850,32 @@ namespace Yvsim.WebGLInput
             }
 
             return TryGetSelectedText(target, out value);
+        }
+
+        private static bool TryApplyBrowserTextInputToComponent(
+            Component component, string value, int anchor, int focus, bool selectionAuthoritative)
+        {
+            TextInputTarget target;
+            if (value == null || !TryCreateTarget(component, out target) || !target.IsAlive || target.IsReadOnly)
+            {
+                return false;
+            }
+            string appliedValue = target.IsSingleLine ? RemoveLineBreaks(value) : value;
+            if (target.Text != appliedValue)
+            {
+                target.Text = appliedValue;
+            }
+            if (!target.IsAlive)
+            {
+                return true;
+            }
+            if (selectionAuthoritative)
+            {
+                target.SelectionAnchor = Mathf.Clamp(anchor, 0, target.Text.Length);
+                target.SelectionFocus = Mathf.Clamp(focus, 0, target.Text.Length);
+            }
+            target.RefreshLabel();
+            return true;
         }
 
         private static bool PasteIntoTarget(TextInputTarget target, string value)

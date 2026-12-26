@@ -10,6 +10,71 @@ using UnityEngine.UI;
 
 public sealed class WebGLInputTextEditingTests
 {
+    [TestCase(true)]
+    [TestCase(false)]
+    public void BrowserHistory_UpdatesTheUnfocusedOwnerWithoutChangingTheFocusedControl(bool legacyOwner)
+    {
+        GameObject legacyObject = CreateLegacyInput(out InputField legacy);
+        GameObject tmpObject = CreateTmpInput(out TMP_InputField tmp);
+        try
+        {
+            Component owner = legacyOwner ? (Component)legacy : tmp;
+            Component focused = legacyOwner ? (Component)tmp : legacy;
+            owner.GetType().GetProperty("text").SetValue(owner, "乙222", null);
+            focused.GetType().GetProperty("text").SetValue(focused, "甲111", null);
+            SetFocused(focused);
+            Assert.That(ApplyOwnedBrowserText(owner, "乙22", 3, 3), Is.True);
+            Assert.That(owner.GetType().GetProperty("text").GetValue(owner, null), Is.EqualTo("乙22"));
+            Assert.That(focused.GetType().GetProperty("text").GetValue(focused, null), Is.EqualTo("甲111"));
+            Assert.That(focused.GetType().GetProperty("isFocused").GetValue(focused, null), Is.True);
+            Assert.That(owner.GetType().GetProperty("isFocused").GetValue(owner, null), Is.False);
+        }
+        finally
+        {
+            Object.DestroyImmediate(legacyObject);
+            Object.DestroyImmediate(tmpObject);
+        }
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void BrowserHistory_RejectsReadOnlyAndDestroyedOwners(bool legacyOwner)
+    {
+        GameObject gameObject;
+        Component owner;
+        if (legacyOwner)
+        {
+            gameObject = CreateLegacyInput(out InputField input);
+            owner = input;
+        }
+        else
+        {
+            gameObject = CreateTmpInput(out TMP_InputField input);
+            owner = input;
+        }
+        try
+        {
+            owner.GetType().GetProperty("text").SetValue(owner, "保持原文", null);
+            owner.GetType().GetProperty("readOnly").SetValue(owner, true, null);
+            Assert.That(ApplyOwnedBrowserText(owner, "不应写入", 0, 0), Is.False);
+            Assert.That(owner.GetType().GetProperty("text").GetValue(owner, null), Is.EqualTo("保持原文"));
+            Object.DestroyImmediate(gameObject);
+            Assert.That(ApplyOwnedBrowserText(owner, "不应写入", 0, 0), Is.False);
+        }
+        finally
+        {
+            if (gameObject != null) Object.DestroyImmediate(gameObject);
+        }
+    }
+
+    private static bool ApplyOwnedBrowserText(Component owner, string text, int anchor, int focus)
+    {
+        MethodInfo method = typeof(WebGLClipboardPasteBridge).GetMethod(
+            "TryApplyBrowserTextInputToComponent", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.That(method, Is.Not.Null);
+        return (bool)method.Invoke(null, new object[] { owner, text, anchor, focus, true });
+    }
+
     [Test]
     public void TmpInput_PasteReplacesSelectionAndPreservesUnicode()
     {

@@ -362,7 +362,7 @@ function testUtf8AndSelectionCallback(harness) {
   runtime.sendTextInputState(element);
 
   assert.strictEqual(dynCalls.length, 1);
-  assert.strictEqual(dynCalls[0].signature, 'viiiii');
+  assert.strictEqual(dynCalls[0].signature, 'viiiiii');
   assert.strictEqual(dynCalls[0].callback, 73);
   assert.strictEqual(dynCalls[0].args[2], 5);
   assert.strictEqual(dynCalls[0].args[3], 2);
@@ -759,8 +759,8 @@ function testPointerSelectionAuthorityWaitsForUnityCompletion(harness) {
   input.dispatch('select');
   let textCalls = dynCalls.filter(call => call.callback === 501);
   assert.strictEqual(textCalls.length, 1);
-  assert.strictEqual(textCalls[0].signature, 'viiiii');
-  assert.deepStrictEqual(Array.from(textCalls[0].args.slice(2)), [0, 1, 0]);
+  assert.strictEqual(textCalls[0].signature, 'viiiiii');
+  assert.deepStrictEqual(Array.from(textCalls[0].args.slice(2)), [0, 1, 0, 0]);
 
   // Unity 的最终反向选区要一直保留到 release 握手结束。
   library.YvsimWebGLInput_UpdateTextInput(
@@ -811,7 +811,7 @@ function testPointerSelectionAuthorityWaitsForUnityCompletion(harness) {
   input.dispatch('select');
   textCalls = dynCalls.filter(call => call.callback === 501);
   assert.strictEqual(textCalls.length, 2);
-  assert.deepStrictEqual(Array.from(textCalls[1].args.slice(2)), [9, 3, 1]);
+  assert.deepStrictEqual(Array.from(textCalls[1].args.slice(2)), [9, 3, 1, 0]);
 
   library.YvsimWebGLInput_UnregisterCallbacks();
   assert.strictEqual(runtime.pointerDownCallback, 0);
@@ -1640,6 +1640,71 @@ function testTextInputReleasesPointerLock(harness) {
   assert.strictEqual(document.activeElement, runtime.multiLineInput);
 }
 
+function beginOwnedInput(harness, owner, value, lineMode) {
+  const pointer = 1024;
+  const length = writeUtf8(harness, pointer, value);
+  if (typeof harness.library.YvsimWebGLInput_SetTextInputOwner === 'function') {
+    harness.library.YvsimWebGLInput_SetTextInputOwner(owner);
+  }
+  harness.library.YvsimWebGLInput_BeginTextInput(
+    pointer, length, value.length, value.length, lineMode || 0,
+    0, 0, 500, 200, 1000, 500
+  );
+  return harness.runtime.activeTextElement;
+}
+
+function testInputOwnersRetainIndependentNativeEditingElements(harness) {
+  const { runtime, library, dynCalls } = harness;
+  library.YvsimWebGLInput_RegisterTextInputCallback(601);
+  const first = beginOwnedInput(harness, 101, 'UGUI 起点', 0);
+  first.value = 'UGUI 中文😀';
+  first.setSelectionRange(5, 7, 'backward');
+  library.YvsimWebGLInput_EndTextInput();
+  const second = beginOwnedInput(harness, 202, 'TMP 起点', 0);
+  assert.notStrictEqual(second, first, 'native undo must retain distinct DOM targets for different Unity controls');
+  second.value = 'TMP 已修改';
+  const beforeStaleEvent = dynCalls.length;
+  first.dispatch('input');
+  assert.strictEqual(dynCalls.length, beforeStaleEvent, 'inactive owner cannot write to the current control');
+  first.value = 'UGUI 撤销';
+  first.dispatch('input', { inputType: 'historyUndo' });
+  assert.strictEqual(dynCalls.length, beforeStaleEvent + 1);
+  assert.strictEqual(dynCalls[dynCalls.length - 1].args[5], 101, 'native history callback keeps its actual owner');
+  assert.strictEqual(runtime.activeTextElement, second);
+  assert.strictEqual(second.value, 'TMP 已修改');
+  first.value = 'UGUI 中文😀';
+  first.dispatch('input', { inputType: 'historyRedo' });
+  library.YvsimWebGLInput_EndTextInput();
+  const returned = beginOwnedInput(harness, 101, 'UGUI 中文😀', 0);
+  assert.strictEqual(returned, first, 'refocusing keeps the native element and its browser editing history');
+  assert.strictEqual(returned.value, 'UGUI 中文😀');
+  const multiline = beginOwnedInput(harness, 303, '多行\n起点', 2);
+  beginOwnedInput(harness, 404, '其他多行', 1);
+  assert.strictEqual(beginOwnedInput(harness, 303, '多行\n起点', 2), multiline);
+  assert.strictEqual(runtime.activeTextElement, multiline);
+}
+
+function testInputOwnerHistorySurvivesFullscreenHostAndOwnerCleanup(harness) {
+  const { runtime, library, document } = harness;
+  const first = beginOwnedInput(harness, 101, '第一个', 0);
+  const second = beginOwnedInput(harness, 202, '第二个', 2);
+  runtime.requestFullscreenThroughWrapper(function () { document.fullscreenElement = this; }, 'requestFullscreen', []);
+  assert.strictEqual(first.parentNode, runtime.fullscreenWrapper, 'inactive input stays mounted during fullscreen');
+  assert.strictEqual(second.parentNode, runtime.fullscreenWrapper);
+  document.fullscreenElement = null;
+  runtime.cleanupFullscreenWrapper();
+  assert.strictEqual(first.parentNode, document.body, 'cleanup must not discard inactive native history elements');
+  assert.strictEqual(second.parentNode, document.body);
+  library.YvsimWebGLInput_ReleaseTextInputOwner(101);
+  assert.strictEqual(first.parentNode, null);
+  assert.strictEqual(runtime.activeTextElement, second, 'destroyed inactive owner must not end the active session');
+  library.YvsimWebGLInput_ReleaseTextInputOwner(202);
+  assert.strictEqual(second.parentNode, null);
+  assert.strictEqual(runtime.activeTextElement, null);
+  runtime.removeTextElements();
+  assert.strictEqual(Object.keys(runtime.textInputOwners).length, 0);
+}
+
 const jslibPath = path.resolve(
   __dirname,
   '..',
@@ -1667,7 +1732,9 @@ const tests = [
   testEnterKeysDelegateToUnityForEveryLineMode,
   testEndedInputSessionIgnoresOldKeydownFallback,
   testStaleCompositionCannotWriteNewInputSession,
-  testTextInputReleasesPointerLock
+  testTextInputReleasesPointerLock,
+  testInputOwnersRetainIndependentNativeEditingElements,
+  testInputOwnerHistorySurvivesFullscreenHostAndOwnerCleanup
 ];
 
 (async () => {

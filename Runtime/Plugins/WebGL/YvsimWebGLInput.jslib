@@ -35,6 +35,8 @@ var YvsimWebGLInputLibrary = {
     fullscreenCanvasStyleSnapshot: null,
     singleLineInput: null,
     multiLineInput: null,
+    textInputOwnerId: 0,
+    textInputOwners: {},
     activeTextElement: null,
     activeLineMode: 0,
     textInputSessionId: 0,
@@ -66,9 +68,7 @@ var YvsimWebGLInputLibrary = {
     },
 
     isManagedTextElement: function (element) {
-      return !!element &&
-        (element === YvsimWebGLInput.singleLineInput ||
-         element === YvsimWebGLInput.multiLineInput);
+      return !!element && element.yvsimManagedTextInput === true;
     },
 
     isCanvasFullscreenTextElement: function (element) {
@@ -485,14 +485,12 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
-      if (YvsimWebGLInput.singleLineInput &&
-          YvsimWebGLInput.singleLineInput.parentNode !== host) {
-        host.appendChild(YvsimWebGLInput.singleLineInput);
-      }
-
-      if (YvsimWebGLInput.multiLineInput &&
-          YvsimWebGLInput.multiLineInput.parentNode !== host) {
-        host.appendChild(YvsimWebGLInput.multiLineInput);
+      var owners = YvsimWebGLInput.textInputOwners;
+      var keys = Object.keys(owners);
+      for (var i = 0; i < keys.length; i += 1) {
+        var pair = owners[keys[i]];
+        if (pair.single.parentNode !== host) host.appendChild(pair.single);
+        if (pair.multi.parentNode !== host) host.appendChild(pair.multi);
       }
     },
 
@@ -1048,6 +1046,8 @@ var YvsimWebGLInputLibrary = {
 
     createTextElement: function (multiline) {
       var element = document.createElement(multiline ? 'textarea' : 'input');
+      element.yvsimManagedTextInput = true;
+      element.yvsimTextInputOwnerId = YvsimWebGLInput.textInputOwnerId;
       if (!multiline) {
         element.type = 'text';
       }
@@ -1090,9 +1090,11 @@ var YvsimWebGLInputLibrary = {
         YvsimWebGLInput.sendTextInputState(element);
       }, false);
 
-      element.addEventListener('input', function () {
+      element.addEventListener('input', function (event) {
         YvsimWebGLInput.inputMutationSerial += 1;
-        YvsimWebGLInput.sendTextInputState(element);
+        // Native undo is document-wide and can edit a currently unfocused control.
+        var history = event && (event.inputType === 'historyUndo' || event.inputType === 'historyRedo');
+        YvsimWebGLInput.sendTextInputState(element, history);
       }, false);
 
       element.addEventListener('beforeinput', function (event) {
@@ -1243,13 +1245,17 @@ var YvsimWebGLInputLibrary = {
     },
 
     ensureTextElements: function () {
-      if (!YvsimWebGLInput.singleLineInput) {
-        YvsimWebGLInput.singleLineInput = YvsimWebGLInput.createTextElement(false);
+      var key = '$' + YvsimWebGLInput.textInputOwnerId;
+      var pair = YvsimWebGLInput.textInputOwners[key];
+      if (!pair) {
+        pair = {
+          single: YvsimWebGLInput.createTextElement(false),
+          multi: YvsimWebGLInput.createTextElement(true)
+        };
+        YvsimWebGLInput.textInputOwners[key] = pair;
       }
-
-      if (!YvsimWebGLInput.multiLineInput) {
-        YvsimWebGLInput.multiLineInput = YvsimWebGLInput.createTextElement(true);
-      }
+      YvsimWebGLInput.singleLineInput = pair.single;
+      YvsimWebGLInput.multiLineInput = pair.multi;
 
       YvsimWebGLInput.mountTextElements();
     },
@@ -1282,9 +1288,10 @@ var YvsimWebGLInputLibrary = {
       }
     },
 
-    sendTextInputState: function (element) {
+    sendTextInputState: function (element, nativeHistory) {
       if (YvsimWebGLInput.suppressDomEvents ||
-          element !== YvsimWebGLInput.activeTextElement ||
+          !YvsimWebGLInput.isManagedTextElement(element) ||
+          (element !== YvsimWebGLInput.activeTextElement && !nativeHistory) ||
           !YvsimWebGLInput.textInputCallback) {
         return;
       }
@@ -1306,12 +1313,13 @@ var YvsimWebGLInputLibrary = {
           HEAPU8.set(bytes, pointer);
         }
 
-        dynCall('viiiii', YvsimWebGLInput.textInputCallback, [
+        dynCall('viiiiii', YvsimWebGLInput.textInputCallback, [
           pointer,
           bytes.length,
           selection.anchor,
           selection.focus,
-          YvsimWebGLInput.canvasPointerInteractionActive ? 0 : 1
+          YvsimWebGLInput.canvasPointerInteractionActive ? 0 : 1,
+          element.yvsimTextInputOwnerId
         ]);
       } finally {
         _free(pointer);
@@ -1447,16 +1455,31 @@ var YvsimWebGLInputLibrary = {
       }
     },
 
+    releaseTextInputOwner: function (ownerId) {
+      var key = '$' + ownerId;
+      var pair = YvsimWebGLInput.textInputOwners[key];
+      if (!pair) return;
+      if (YvsimWebGLInput.activeTextElement === pair.single ||
+          YvsimWebGLInput.activeTextElement === pair.multi) YvsimWebGLInput.endTextInput();
+      var elements = [pair.single, pair.multi];
+      for (var i = 0; i < elements.length; i += 1) {
+        elements[i].yvsimManagedTextInput = false;
+        if (elements[i].parentNode) elements[i].parentNode.removeChild(elements[i]);
+      }
+      delete YvsimWebGLInput.textInputOwners[key];
+      if (YvsimWebGLInput.textInputOwnerId === ownerId) {
+        YvsimWebGLInput.singleLineInput = null;
+        YvsimWebGLInput.multiLineInput = null;
+      }
+    },
+
     removeTextElements: function () {
       YvsimWebGLInput.endTextInput();
-
-      if (YvsimWebGLInput.singleLineInput && YvsimWebGLInput.singleLineInput.parentNode) {
-        YvsimWebGLInput.singleLineInput.parentNode.removeChild(YvsimWebGLInput.singleLineInput);
+      var keys = Object.keys(YvsimWebGLInput.textInputOwners);
+      for (var i = 0; i < keys.length; i += 1) {
+        YvsimWebGLInput.releaseTextInputOwner(Number(keys[i].substring(1)));
       }
-      if (YvsimWebGLInput.multiLineInput && YvsimWebGLInput.multiLineInput.parentNode) {
-        YvsimWebGLInput.multiLineInput.parentNode.removeChild(YvsimWebGLInput.multiLineInput);
-      }
-
+      YvsimWebGLInput.textInputOwnerId = 0;
       YvsimWebGLInput.singleLineInput = null;
       YvsimWebGLInput.multiLineInput = null;
     },
@@ -1821,6 +1844,19 @@ var YvsimWebGLInputLibrary = {
   YvsimWebGLInput_SetCopyText: function (utf8Bytes, byteLength) {
     YvsimWebGLInput.copyText = YvsimWebGLInput.readUtf8(utf8Bytes, byteLength);
     YvsimWebGLInput.copyTextReady = true;
+  },
+
+  YvsimWebGLInput_SetTextInputOwner__deps: ['$YvsimWebGLInput'],
+  YvsimWebGLInput_SetTextInputOwner: function (ownerId) {
+    if (YvsimWebGLInput.textInputOwnerId !== ownerId) {
+      YvsimWebGLInput.endTextInput();
+      YvsimWebGLInput.textInputOwnerId = ownerId;
+    }
+  },
+
+  YvsimWebGLInput_ReleaseTextInputOwner__deps: ['$YvsimWebGLInput'],
+  YvsimWebGLInput_ReleaseTextInputOwner: function (ownerId) {
+    YvsimWebGLInput.releaseTextInputOwner(ownerId);
   },
 
   YvsimWebGLInput_BeginTextInput__deps: ['$YvsimWebGLInput'],

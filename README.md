@@ -6,13 +6,13 @@
 
 ## 安装与依赖
 
-当前源码版本为 **1.0.0**。Unity 最低版本为 **2021.3**。安装本地源码时：
+当前源码版本为 **1.0.1**。Unity 最低版本为 **2021.3**。安装本地源码时：
 
 1. 在 Package Manager 选择 **Add package from disk**，选择本包 `com.yvsim.webgl-input/package.json`。
 2. 等待 Unity 完成依赖解析和编译。也可将本包完整目录放入工程的 `Packages/`，作为 Embedded Package。
 
 本包不依赖 Inspector Groups 或其他 Yvsim 包。所需 Unity 依赖由 `package.json` 声明并由 UPM 解析。
-本包提供本地源码、Git 和 OpenUPM 安装方式；固定版本使用 `1.0.0`，具体步骤见下文。
+要使用 `1.0.1` 的修复，请安装本地源码或下文的 Git `#main` 分支。Git 标签 `v1.0.0` 和 OpenUPM 的 `1.0.0` 均对应首次发布的版本。
 
 本包通过反射访问 TMP/uGUI，不强制安装这两个 UI 包。项目需自行使用至少一种受支持的输入框，并安装相应 UI 包和字体。
 本包最低支持 Unity 2021.3；更高版本仍需检查反射与 WebGL 模板行为。
@@ -35,6 +35,9 @@ Editor Play Mode 不运行浏览器桥，即使 Build Target 为 WebGL；编辑�
 - 输入会话临时关闭 `UnityEngine.WebGLInput.captureAllKeyboardInput`，结束后恢复原值；同时退出 Pointer Lock。
 - 不支持 UI Toolkit TextField、图片/文件/HTML/RTF 剪贴板，也不提供后台任意读取系统剪贴板的接口。
 - 不改变网页其他 HTML 输入框的原生行为。非 WebGL Player 不加载浏览器 JS 桥。
+- 每个 Unity 输入框使用独立的浏览器代理，原生撤销/重做按历史所属控件回写，避免把其他输入框的历史文字写入当前框；控件销毁后释放对应代理。
+
+撤销的分组和跨控件顺序由浏览器决定，不承诺只影响当前焦点框，也不持久保存到页面刷新之后。
 
 字体缺少字形时仍会显示方框，应给 TMP 配置字符覆盖与 fallback。
 密码输入同样经过浏览器代理与 WebGL 内存；业务自行决定复制、存储和传输策略。

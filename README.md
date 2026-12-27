@@ -4,6 +4,10 @@
 覆盖中文 IME composition、纯文本剪贴板、选区同步、方向键编辑与全屏输入。
 运行时自动初始化，无需在场景挂脚本或修改 WebGL 模板。
 
+在 Package Manager 中导入 **WebGL Input Demo**，打开 `WebGLInputDemo.unity` 体验两列输入框。[查看示例准备步骤](#示例与回归)
+
+![WebGL Input Demo 中的 uGUI 与 TMP 输入框](Documentation~/WebGLInputDemo.png)
+
 ## 安装与依赖
 
 WebGL Input 1.0.2 支持 Unity 2021.3 及以上版本。此版本修复了多行回车和切换全屏后撤销中断的问题。升级后需重新构建 WebGL Player。安装本地源码的步骤如下。
@@ -107,8 +111,17 @@ bool selected = WebGLClipboardPasteBridge.TryGetSelectedText(out string selectio
 
 ## 示例与回归
 
-从 Package Manager 导入 **Fullscreen Controls**。示例只提供可绑定 Button 的三个全屏方法，
-没有预制输入场景；将组件挂到对象并配置按钮，再在现有 TMP/uGUI 场景中验证。
+1. 在 Package Manager 安装 **Unity UI** 和 **TextMesh Pro**。执行 **Window > TextMeshPro > Import TMP Essential Resources**。示例使用传统输入模块，Active Input Handling 选 **Input Manager (Old)** 或 **Both**。
+2. 在 **WebGL Input > Samples** 中导入 **WebGL Input Demo**，双击导入目录中的 `WebGLInputDemo.unity`，点击 **Play**。场景已包含 Camera、Canvas、EventSystem 和按钮，无需手动连线。
+3. 左侧是 uGUI，右侧是 TMP。每列依次为单行提交、多行换行、多行提交和密码框。拖选文字时可在底部查看光标位置和选中长度。点击 **Hide fields** 再点击 **Show fields** 检查文本保留，点击 **Clear all** 清空全部输入框。
+4. 测试中文时，选中 `Canvas/WebGL Input`，将项目自己的中文字体与 TMP 字体资源分别拖到 WebGL Input Sample 组件的 `uguiFont` 和 `tmpFont` 字段。默认英文界面使用 Unity 内置 Arial 和 TMP 的 LiberationSans SDF，未附带中文字体。
+5. 验证浏览器输入时，把示例场景加入 Build Settings 并作为启动场景，构建 WebGL 后通过 HTTP/HTTPS 打开。使用 **Fullscreen** 切换全屏。编辑器可体验界面，浏览器输入桥和全屏切换需要 WebGL Player。
+
+从 1.0.1 升级时，如果已导入旧版 Fullscreen Controls，请先备份自定义修改，避免两份 `WebGLInputFullscreenExample.cs` 同时存在。新版保留原脚本和 GUID。
+
+[示例操作与三个全屏 API 的用法](Samples~/WebGL%20Input%20Demo/README.md)
+
+### 回归测试
 
 在包根目录执行以下回归测试。前两项需要 Node.js 18+，无 npm 依赖。第三项需要 Windows Edge，可通过 `EDGE_PATH` 指定安装位置，输出目录可自行指定。
 
@@ -164,7 +177,7 @@ https://github.com/liuyan7669/com.yvsim.webgl-input.git#main
 - URL：`https://package.openupm.com`
 - Scope：`com.yvsim`
 
-然后在 Package Manager 中通过 Add package by name 输入 `com.yvsim.webgl-input`，版本填 `1.0.2`。也可从 My Registries 中选择本包。声明的 Yvsim 依赖由 OpenUPM 解析，Unity 官方依赖仍由 Unity 注册表提供。
+然后在 Package Manager 中通过 Add package by name 输入 `com.yvsim.webgl-input`，版本填 `1.0.2`。也可从 My Registries 中选择本包。Unity 官方依赖由 Unity 注册表提供。
 
 如果已安装 OpenUPM CLI，可在工程根目录执行：
 

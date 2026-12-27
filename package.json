@@ -18,9 +18,9 @@
   ],
   "samples": [
     {
-      "displayName": "Fullscreen Controls",
-      "description": "提供可绑定 Button 的全屏控制组件，覆盖 Screen.fullScreen 和两种 Screen.SetResolution 入口。示例不包含预制输入场景；请在现有 TMP/uGUI 场景中绑定按钮并构建 WebGL，验证全屏期间的文本输入。",
-      "path": "Samples~/Fullscreen Controls"
+      "displayName": "WebGL Input Demo",
+      "description": "打开 WebGLInputDemo.unity，对照体验 uGUI 和 TMP 的单行、多行、密码输入、文本选择、撤销和全屏切换。导入前请安装 Unity UI、TextMesh Pro 并导入 TMP Essential Resources。",
+      "path": "Samples~/WebGL Input Demo"
     }
   ],
   "dependencies": {

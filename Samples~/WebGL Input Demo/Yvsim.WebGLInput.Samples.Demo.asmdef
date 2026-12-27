@@ -1,0 +1,7 @@
+{
+  "name": "Yvsim.WebGLInput.Samples.Demo",
+  "references": [
+    "UnityEngine.UI",
+    "Unity.TextMeshPro"
+  ]
+}

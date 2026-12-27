@@ -46,6 +46,15 @@ namespace Yvsim.WebGLInput
         private static Component caretWidthOwner;
         private static int originalCaretWidth;
 
+        internal sealed class BrowserInputOwner
+        {
+            public TextInputTarget Target;
+            public string SyncedText;
+        }
+
+        private static readonly Dictionary<int, BrowserInputOwner> BrowserInputOwners =
+            new Dictionary<int, BrowserInputOwner>();
+
 #if UNITY_WEBGL && !UNITY_EDITOR
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int PasteCallback(IntPtr utf8Bytes, int byteLength);
@@ -90,13 +99,13 @@ namespace Yvsim.WebGLInput
 
         private static bool isRegistered;
         private static TextInputTarget activeInput;
-        private static readonly Dictionary<int, Component> BrowserInputOwners = new Dictionary<int, Component>();
         private static readonly List<int> DestroyedBrowserInputOwners = new List<int>();
         private static float nextOwnerCleanupTime;
         private static string lastSyncedText;
         private static int lastSyncedAnchor = -1;
         private static int lastSyncedFocus = -1;
         private static int lastSyncedLineMode = -1;
+        private static bool lastSyncedIsPassword;
         private static Rect lastSyncedScreenRect;
         private static int lastScreenWidth;
         private static int lastScreenHeight;
@@ -134,6 +143,19 @@ namespace Yvsim.WebGLInput
         private static extern void YvsimWebGLInput_SetTextInputOwner(int ownerId);
 
         [DllImport("__Internal")]
+        private static extern void YvsimWebGLInput_SetTextInputPassword(int isPassword);
+
+        [DllImport("__Internal")]
+        private static extern void YvsimWebGLInput_SyncParkedTextInput(
+            int ownerId,
+            byte[] utf8Bytes,
+            int byteLength,
+            int selectionAnchor,
+            int selectionFocus,
+            int lineMode,
+            int isPassword);
+
+        [DllImport("__Internal")]
         private static extern void YvsimWebGLInput_ReleaseTextInputOwner(int ownerId);
 
         [DllImport("__Internal")]
@@ -168,6 +190,9 @@ namespace Yvsim.WebGLInput
         private static extern void YvsimWebGLInput_EndTextInput();
 
         [DllImport("__Internal")]
+        private static extern void YvsimWebGLInput_UnregisterCallbacks();
+
+        [DllImport("__Internal")]
         private static extern void YvsimWebGLInput_EnsureTextInputFocus();
 
         [DllImport("__Internal")]
@@ -197,7 +222,7 @@ namespace Yvsim.WebGLInput
             get
             {
 #if UNITY_WEBGL && !UNITY_EDITOR
-                return activeInput != null && activeInput.IsAlive;
+                return activeInput != null && activeInput.IsUsable;
 #else
                 return false;
 #endif
@@ -209,9 +234,9 @@ namespace Yvsim.WebGLInput
         [Preserve]
         private static void ResetStaticState()
         {
+            BrowserInputOwners.Clear();
 #if UNITY_WEBGL && !UNITY_EDITOR
             isRegistered = false;
-            BrowserInputOwners.Clear();
             DestroyedBrowserInputOwners.Clear();
             nextOwnerCleanupTime = 0f;
             pointerReleaseRecoveryPending = false;
@@ -252,6 +277,22 @@ namespace Yvsim.WebGLInput
 #endif
         }
 
+        private static bool BeginBrowserPointerInteraction(int screenX, int screenY, bool shift, int clickCount)
+        {
+            // 两次按下之间可能没有 Unity 帧。上一手势的补发或取消不能作用于新手势。
+            pointerReleaseRecoveryPending = false;
+            pointerCancelRecoveryPending = false;
+            pointerReleaseMissedFrameCount = 0;
+
+            // Shift 沿用原锚点，双击保留输入框自己的选词语义。
+            pointerDownAnchorPending = !shift && clickCount <= 1;
+            if (pointerDownAnchorPending)
+            {
+                pointerDownScreenPosition = new Vector2(screenX, screenY);
+            }
+            return pointerDownAnchorPending;
+        }
+
         private static void QueueBrowserPointerReleaseRecovery()
         {
             pointerReleaseRecoveryPending = true;
@@ -272,7 +313,16 @@ namespace Yvsim.WebGLInput
             try
             {
                 string value = DecodeUtf8(utf8Bytes, byteLength);
-                return TryPasteIntoFocusedInput(value) ? 1 : 0;
+                TextInputTarget target = activeInput;
+                try
+                {
+                    return TryPasteIntoFocusedInput(value) ? 1 : 0;
+                }
+                finally
+                {
+                    // Canvas 收到粘贴时 DOM 没有原生插入。同帧的下一个按键必须基于粘贴后的值。
+                    FinishBrowserEdit(target, true);
+                }
             }
             catch (Exception exception)
             {
@@ -293,7 +343,7 @@ namespace Yvsim.WebGLInput
                     return 0;
                 }
 
-                byte[] utf8Bytes = StrictUtf8.GetBytes(value);
+                byte[] utf8Bytes = Encoding.UTF8.GetBytes(value);
                 YvsimWebGLInput_SetCopyText(utf8Bytes, utf8Bytes.Length);
                 return 1;
             }
@@ -317,25 +367,66 @@ namespace Yvsim.WebGLInput
             try
             {
                 string value = DecodeUtf8(utf8Bytes, byteLength);
-                Component owner;
-                if (!BrowserInputOwners.TryGetValue(ownerId, out owner) || owner == null)
-                {
-                    return;
-                }
-                if (activeInput != null && activeInput.Represents(owner))
-                {
-                    ApplyBrowserTextInput(value, selectionAnchor, selectionFocus, selectionAuthoritative != 0);
-                }
-                else
-                {
-                    // 浏览器原生 undo/redo 可以作用于失焦控件，必须写回历史所属组件。
-                    TryApplyBrowserTextInputToComponent(owner, value, selectionAnchor, selectionFocus, true);
-                }
+                ProcessBrowserInputOwnerChanged(
+                    ownerId,
+                    value,
+                    selectionAnchor,
+                    selectionFocus,
+                    selectionAuthoritative,
+                    activeInput,
+                    ApplyActiveBrowserTextInputFromCallback,
+                    SynchronizeActiveBrowserTextInputFromCallback,
+                    SyncParkedBrowserTextInput);
             }
             catch (Exception exception)
             {
                 Debug.LogException(exception);
             }
+        }
+
+        private static void ApplyActiveBrowserTextInputFromCallback(
+            string value,
+            int selectionAnchor,
+            int selectionFocus,
+            bool selectionAuthoritative,
+            bool checkReplacement)
+        {
+            ApplyBrowserTextInput(
+                value,
+                selectionAnchor,
+                selectionFocus,
+                selectionAuthoritative,
+                checkReplacement);
+        }
+
+        private static void SynchronizeActiveBrowserTextInputFromCallback()
+        {
+            SynchronizeBrowserTextInput(false);
+        }
+
+        private static void SyncParkedBrowserTextInput(int ownerId, TextInputTarget target)
+        {
+            if (target == null || !target.IsAlive)
+            {
+                return;
+            }
+
+            if (activeInput != null && activeInput.Represents(target.Component))
+            {
+                return;
+            }
+
+            string text = target.Text;
+            target.NormalizeSelection(text);
+            byte[] utf8Bytes = Encoding.UTF8.GetBytes(text);
+            YvsimWebGLInput_SyncParkedTextInput(
+                ownerId,
+                utf8Bytes,
+                utf8Bytes.Length,
+                target.SelectionAnchor,
+                target.SelectionFocus,
+                target.LineMode,
+                target.IsPassword ? 1 : 0);
         }
 
         [MonoPInvokeCallback(typeof(NavigationCallback))]
@@ -344,7 +435,7 @@ namespace Yvsim.WebGLInput
         {
             try
             {
-                if (activeInput == null || !activeInput.IsAlive || !activeInput.IsFocused)
+                if (activeInput == null || !activeInput.IsUsable || !activeInput.IsFocused)
                 {
                     return 0;
                 }
@@ -354,7 +445,8 @@ namespace Yvsim.WebGLInput
                     return 0;
                 }
 
-                InvalidateSyncedSelection();
+                // 下一次原生编辑可能早于下一帧，必须先将导航结果写回 DOM。
+                SynchronizeBrowserTextInput(false);
                 return 1;
             }
             catch (Exception exception)
@@ -370,7 +462,7 @@ namespace Yvsim.WebGLInput
         {
             try
             {
-                if (activeInput == null || !activeInput.IsAlive || !activeInput.IsFocused)
+                if (activeInput == null || !activeInput.IsUsable || !activeInput.IsFocused)
                 {
                     return 0;
                 }
@@ -381,7 +473,7 @@ namespace Yvsim.WebGLInput
                     return 0;
                 }
 
-                if (finished || activeInput == null || !activeInput.IsAlive || !activeInput.IsFocused)
+                if (finished || activeInput == null || !activeInput.IsUsable || !activeInput.IsFocused)
                 {
                     EndBrowserTextInput();
                 }
@@ -446,17 +538,7 @@ namespace Yvsim.WebGLInput
         {
             try
             {
-                // Shift+拖动会沿用 Unity 现有 anchor，只改变 focus；双击拖动则沿用
-                // TMP/UGUI 的选词语义。两者都不能按普通拖动重建锚点。
-                if (shift != 0 || clickCount > 1)
-                {
-                    pointerDownAnchorPending = false;
-                    return 0;
-                }
-
-                pointerDownScreenPosition = new Vector2(screenX, screenY);
-                pointerDownAnchorPending = true;
-                return 1;
+                return BeginBrowserPointerInteraction(screenX, screenY, shift != 0, clickCount) ? 1 : 0;
             }
             catch (Exception exception)
             {
@@ -472,9 +554,9 @@ namespace Yvsim.WebGLInput
             {
                 nextOwnerCleanupTime = Time.realtimeSinceStartup + 1f;
                 DestroyedBrowserInputOwners.Clear();
-                foreach (KeyValuePair<int, Component> entry in BrowserInputOwners)
+                foreach (KeyValuePair<int, BrowserInputOwner> entry in BrowserInputOwners)
                 {
-                    if (entry.Value == null)
+                    if (!entry.Value.Target.IsAlive)
                     {
                         DestroyedBrowserInputOwners.Add(entry.Key);
                     }
@@ -486,7 +568,7 @@ namespace Yvsim.WebGLInput
                 }
             }
             TextInputTarget selectedInput;
-            if (!TryResolveSelectedInput(out selectedInput) || !selectedInput.IsFocused)
+            if (!TryResolveSelectedInput(out selectedInput, activeInput) || !selectedInput.IsFocused)
             {
                 if (activeInput != null)
                 {
@@ -517,12 +599,14 @@ namespace Yvsim.WebGLInput
             anchor = activeInput.SelectionAnchor;
             focus = activeInput.SelectionFocus;
             int lineMode = activeInput.LineMode;
-            Rect screenRect = GetScreenRect(activeInput.RectTransform);
+            bool isPassword = activeInput.IsPassword;
+            Rect screenRect = activeInput.GetScreenRect();
             int screenWidth = Mathf.Max(Screen.width, 1);
             int screenHeight = Mathf.Max(Screen.height, 1);
 
             bool stateChanged = inputChanged || text != lastSyncedText || anchor != lastSyncedAnchor ||
                                 focus != lastSyncedFocus || lineMode != lastSyncedLineMode ||
+                                isPassword != lastSyncedIsPassword ||
                                 !Approximately(screenRect, lastSyncedScreenRect) ||
                                 screenWidth != lastScreenWidth || screenHeight != lastScreenHeight;
             if (!stateChanged)
@@ -554,7 +638,7 @@ namespace Yvsim.WebGLInput
                 return;
             }
 
-            if (DeferPointerReleaseRecovery(Input.GetMouseButton(0)))
+            if (DeferPointerReleaseRecovery(IsLegacyLeftMouseHeld()))
             {
                 // 这一帧先不补发：给 Unity 原生 mouseup 消费留出窗口。
                 return;
@@ -568,13 +652,12 @@ namespace Yvsim.WebGLInput
 
         internal static void StabilizePendingBrowserPointerDownAnchor()
         {
-#if UNITY_WEBGL && !UNITY_EDITOR
             if (!pointerDownAnchorPending)
             {
                 return;
             }
 
-            if (!Input.GetMouseButton(0) &&
+            if (!IsLegacyLeftMouseHeld() &&
                 !pointerReleaseRecoveryPending &&
                 !pointerCancelRecoveryPending)
             {
@@ -585,7 +668,7 @@ namespace Yvsim.WebGLInput
             }
 
             TextInputTarget selectedInput;
-            if (!TryResolveSelectedInput(out selectedInput) || !selectedInput.IsFocused)
+            if (!TryResolveSelectedInput(out selectedInput, activeInput) || !selectedInput.IsFocused)
             {
                 return;
             }
@@ -599,44 +682,60 @@ namespace Yvsim.WebGLInput
 
             pointerDownAnchorPending = false;
             InvalidateSyncedSelection();
+        }
+
+        private static bool IsLegacyLeftMouseHeld()
+        {
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+            return false;
+#else
+            return Input.GetMouseButton(0);
 #endif
         }
 
         private static void CompleteBrowserPointerInteraction()
         {
-#if UNITY_WEBGL && !UNITY_EDITOR
             pointerDownAnchorPending = false;
             // Unity 已经消费或补齐最终释放状态。先把最终文本和 anchor/focus
             // 单向写回浏览器代理，再允许代理恢复焦点并重新成为键盘选区权威。
-            if (activeInput != null && activeInput.IsAlive && activeInput.IsFocused)
+            if (activeInput != null && activeInput.IsUsable && activeInput.IsFocused)
             {
                 SynchronizeBrowserTextInput(false);
             }
 
             YvsimWebGLInput_CompletePointerInteraction();
-#endif
         }
 
         private static void SynchronizeBrowserTextInput(bool begin)
         {
-            if (activeInput == null || !activeInput.IsAlive || !activeInput.IsFocused)
+            if (activeInput == null || !activeInput.IsUsable || !activeInput.IsFocused)
             {
                 return;
             }
 
             string text = activeInput.Text;
+            activeInput.NormalizeSelection(text);
             int anchor = activeInput.SelectionAnchor;
             int focus = activeInput.SelectionFocus;
             int lineMode = activeInput.LineMode;
-            Rect screenRect = GetScreenRect(activeInput.RectTransform);
+            bool isPassword = activeInput.IsPassword;
+            Rect screenRect = activeInput.GetScreenRect();
             int screenWidth = Mathf.Max(Screen.width, 1);
             int screenHeight = Mathf.Max(Screen.height, 1);
-            byte[] utf8Bytes = StrictUtf8.GetBytes(text);
+            byte[] utf8Bytes = Encoding.UTF8.GetBytes(text);
+            int ownerId = activeInput.Component.GetInstanceID();
+            BrowserInputOwner owner;
+            if (!BrowserInputOwners.TryGetValue(ownerId, out owner))
+            {
+                owner = new BrowserInputOwner();
+                BrowserInputOwners[ownerId] = owner;
+            }
+            owner.Target = activeInput;
+            owner.SyncedText = text;
             if (begin)
             {
-                int ownerId = activeInput.Component.GetInstanceID();
-                BrowserInputOwners[ownerId] = activeInput.Component;
                 YvsimWebGLInput_SetTextInputOwner(ownerId);
+                YvsimWebGLInput_SetTextInputPassword(isPassword ? 1 : 0);
                 YvsimWebGLInput_BeginTextInput(
                     utf8Bytes,
                     utf8Bytes.Length,
@@ -652,6 +751,7 @@ namespace Yvsim.WebGLInput
             }
             else
             {
+                YvsimWebGLInput_SetTextInputPassword(isPassword ? 1 : 0);
                 YvsimWebGLInput_UpdateTextInput(
                     utf8Bytes,
                     utf8Bytes.Length,
@@ -667,25 +767,67 @@ namespace Yvsim.WebGLInput
             }
 
             WebGLKeyboardCapture.Suppress();
-            RememberSyncedState(text, anchor, focus, lineMode, screenRect, screenWidth, screenHeight);
+            RememberSyncedState(text, anchor, focus, lineMode, isPassword, screenRect, screenWidth, screenHeight);
         }
 
         private static void ApplyBrowserTextInput(
             string value,
             int selectionAnchor,
             int selectionFocus,
-            bool selectionAuthoritative)
+            bool selectionAuthoritative,
+            bool checkReplacement)
         {
-            if (activeInput == null || !activeInput.IsAlive || !activeInput.IsFocused)
+            if (activeInput == null || !activeInput.IsUsable || !activeInput.IsFocused)
             {
                 return;
             }
 
-            TryApplyBrowserTextInputToComponent(
-                activeInput.Component, value, selectionAnchor, selectionFocus, selectionAuthoritative);
+            TextInputTarget target = activeInput;
+            try
+            {
+                ApplyBrowserEdit(target, value, selectionAnchor, selectionFocus,
+                    selectionAuthoritative, checkReplacement);
+            }
+            finally
+            {
+                // 校验拒绝、回调抛异常或调整选区时，不能让下一次编辑基于未接受的 DOM 文本。
+                InvalidateSyncedSelection();
+                FinishBrowserEdit(target, false, value, selectionAuthoritative, selectionAnchor, selectionFocus);
+            }
+        }
 
-            // 输入组件可能应用字符限制或验证规则，下一帧把实际接受值重新同步给浏览器。
-            InvalidateSyncedSelection();
+        private static void FinishBrowserEdit(TextInputTarget target, bool forceSync, string value = null,
+            bool selectionAuthoritative = false, int selectionAnchor = 0, int selectionFocus = 0)
+        {
+            if (target == null || activeInput != target)
+            {
+                return;
+            }
+
+            // onValidateInput / onValueChanged 可切焦、禁用或销毁控件。立即结束旧会话，
+            // 让仍在结算按键的 JS 调用栈停止，不能等到 LateUpdate 再切换。
+            if (!target.IsAlive || !target.IsFocused ||
+                !TryResolveSelectedInput(out TextInputTarget selected, target) || selected != target)
+            {
+                EndBrowserTextInput();
+                if (target.IsAlive)
+                {
+                    int ownerId = target.Component.GetInstanceID();
+                    if (BrowserInputOwners.TryGetValue(ownerId, out BrowserInputOwner owner))
+                    {
+                        owner.SyncedText = target.Text;
+                        SyncParkedBrowserTextInput(ownerId, target);
+                    }
+                }
+                return;
+            }
+
+            if (forceSync || target.Text != value || target.IsPassword != lastSyncedIsPassword ||
+                target.LineMode != lastSyncedLineMode || (selectionAuthoritative &&
+                (target.SelectionAnchor != selectionAnchor || target.SelectionFocus != selectionFocus)))
+            {
+                SynchronizeBrowserTextInput(false);
+            }
         }
 
         private static void InvalidateSyncedSelection()
@@ -700,6 +842,7 @@ namespace Yvsim.WebGLInput
             int anchor,
             int focus,
             int lineMode,
+            bool isPassword,
             Rect screenRect,
             int screenWidth,
             int screenHeight)
@@ -708,6 +851,7 @@ namespace Yvsim.WebGLInput
             lastSyncedAnchor = anchor;
             lastSyncedFocus = focus;
             lastSyncedLineMode = lineMode;
+            lastSyncedIsPassword = isPassword;
             lastSyncedScreenRect = screenRect;
             lastScreenWidth = screenWidth;
             lastScreenHeight = screenHeight;
@@ -733,12 +877,11 @@ namespace Yvsim.WebGLInput
 
             RestoreOriginalCaretWidth();
             WebGLKeyboardCapture.Restore();
-            foreach (int ownerId in BrowserInputOwners.Keys)
+            if (isRegistered)
             {
-                YvsimWebGLInput_ReleaseTextInputOwner(ownerId);
+                YvsimWebGLInput_UnregisterCallbacks();
             }
-            BrowserInputOwners.Clear();
-            DestroyedBrowserInputOwners.Clear();
+            ResetStaticState();
         }
 
         private static void ClearActiveInputState()
@@ -750,6 +893,7 @@ namespace Yvsim.WebGLInput
             lastSyncedAnchor = -1;
             lastSyncedFocus = -1;
             lastSyncedLineMode = -1;
+            lastSyncedIsPassword = false;
             lastSyncedScreenRect = default(Rect);
             lastScreenWidth = 0;
             lastScreenHeight = 0;
@@ -790,31 +934,36 @@ namespace Yvsim.WebGLInput
         /// <summary>
         /// 把纯文本插入当前聚焦的 TMP_InputField 或旧版 UGUI InputField，并替换当前选区。
         /// 支持格式正确的 Unicode 文本，包括中文、符号、Emoji 和组合字符。
-        /// 单行输入框会忽略回车和换行；多行输入框会保留换行。
+        /// 按控件校验规则和长度限制处理，仅替换选区。单行输入框忽略回车、换行和制表符。
+        /// 返回 true 表示已处理本次粘贴。若全部字符被拒绝，保留原文和选区。
+        /// 无可编辑的聚焦控件或传入空文本时返回 false。
         /// 图片、文件、富文本格式和格式错误的 UTF-8 不在此方法的支持范围内。
         /// </summary>
         public static bool TryPasteIntoFocusedInput(string value)
         {
-            if (value == null)
+            TextInputTarget target;
+            if (string.IsNullOrEmpty(value) || !TryResolveSelectedInput(out target) || !target.IsFocused)
             {
                 return false;
             }
 
-            TextInputTarget target;
-            return TryResolveSelectedInput(out target) && target.IsFocused && PasteIntoTarget(target, value);
+            string text = target.Text;
+            GetSelectionRange(target, text, out int start, out int end);
+            int caret = start + value.Length;
+            return ApplyUserEdit(target, text, start, end, value, caret, caret, true);
         }
 
         /// <summary>
         /// 把纯文本强制写入指定的文本输入组件。可传入 TMP_InputField 或 UGUI InputField。
-        /// 使用 Component 参数是为了让未安装 TextMesh Pro 或 UGUI 包的 Unity 工程也能编译此程序集。
+        /// 跳过字符校验，调用方负责过滤内容。使用 Component 参数以兼容未安装 TMP 或 UGUI 的工程。
         /// <para>
         /// 这是"强制写入"语义，不是模拟用户输入：只要求组件存活且不是 <c>readOnly</c>，
         /// 刻意不检查 <c>interactable</c>、<c>isActiveAndEnabled</c>、GameObject 是否激活和是否聚焦，
         /// 因此可以写入当前未聚焦、未激活甚至不可交互的输入框。
         /// 需要"只写用户真正能编辑的输入框"时请改用 <see cref="TryPasteIntoFocusedInput"/>。
         /// </para>
-        /// 返回 true 表示文本已写入并更新了光标位置；返回 false 表示组件不是受支持的输入框、
-        /// 已被销毁、处于 <c>readOnly</c> 或 <paramref name="value"/> 为 null，此时不做任何修改。
+        /// 返回 true 表示文本已写入并更新了光标位置。组件不受支持、已销毁、只读、输入为 null、
+        /// 存在不完整的 UTF-16 代理对或 UGUI 剩余容量不足以插入首字符时返回 false。
         /// </summary>
         public static bool PasteIntoInput(Component input, string value)
         {
@@ -856,26 +1005,211 @@ namespace Yvsim.WebGLInput
             Component component, string value, int anchor, int focus, bool selectionAuthoritative)
         {
             TextInputTarget target;
-            if (value == null || !TryCreateTarget(component, out target) || !target.IsAlive || target.IsReadOnly)
+            if (value == null || !TryCreateTarget(component, out target) || !target.IsUsable)
             {
                 return false;
             }
-            string appliedValue = target.IsSingleLine ? RemoveLineBreaks(value) : value;
-            if (target.Text != appliedValue)
+
+            return ApplyBrowserEdit(target, value, anchor, focus, selectionAuthoritative, false);
+        }
+
+        private static bool ApplyBrowserEdit(TextInputTarget target, string value, int anchor, int focus,
+            bool selectionAuthoritative, bool checkReplacement)
+        {
+            string text = target.Text;
+            if (text == value)
             {
-                target.Text = appliedValue;
-            }
-            if (!target.IsAlive)
-            {
+                // 选择 abc 中的 b 再键入 b 也要执行校验。只移动光标时不可重复调用校验器。
+                if (checkReplacement && selectionAuthoritative)
+                {
+                    GetSelectionRange(target, text, out int from, out int to);
+                    if (from < to && anchor == to && focus == to)
+                    {
+                        return ApplyUserEdit(target, text, from, to, text.Substring(from, to - from),
+                            anchor, focus, true);
+                    }
+                }
+                if (selectionAuthoritative)
+                {
+                    target.SetSelection(text, anchor, focus);
+                    target.RefreshLabel();
+                }
                 return true;
             }
-            if (selectionAuthoritative)
+
+            // 优先用实际选区定位替换范围，避免重复字符把插入位置挪到后面。
+            // 撤销、自动纠错或失焦控件的历史操作则根据前后文本找出变化区间。
+            GetSelectionRange(target, text, out int start, out int end);
+            int insertedEnd = value.Length - (text.Length - end);
+            if (insertedEnd < start || anchor != insertedEnd || focus != insertedEnd ||
+                string.CompareOrdinal(text, 0, value, 0, start) != 0 ||
+                string.CompareOrdinal(text, end, value, insertedEnd, text.Length - end) != 0)
             {
-                target.SelectionAnchor = Mathf.Clamp(anchor, 0, target.Text.Length);
-                target.SelectionFocus = Mathf.Clamp(focus, 0, target.Text.Length);
+                start = 0;
+                while (start < text.Length && start < value.Length && text[start] == value[start])
+                {
+                    start++;
+                }
+                start = ClampBoundary(text, start, false);
+                end = text.Length;
+                insertedEnd = value.Length;
+                while (end > start && insertedEnd > start && text[end - 1] == value[insertedEnd - 1])
+                {
+                    end--;
+                    insertedEnd--;
+                }
+                if (ClampBoundary(text, end, true) != end)
+                {
+                    end++;
+                    insertedEnd++;
+                }
             }
-            target.RefreshLabel();
+            return ApplyUserEdit(target, text, start, end, value.Substring(start, insertedEnd - start),
+                anchor, focus, selectionAuthoritative);
+        }
+
+        // 浏览器传完整文本，Unity 的校验回调却要求「移除选区后的文本、插入点、单字符」。
+        // 只验证新增内容，按实际接受量映射两个端点，避免吞掉后缀或重复校验已有文字。
+        private static bool ApplyUserEdit(TextInputTarget target, string original, int start, int end,
+            string insertion, int anchor, int focus, bool selectionAuthoritative)
+        {
+            string text = original.Remove(start, end - start);
+            int position = start;
+            int mappedAnchor = Mathf.Min(anchor, start);
+            int mappedFocus = Mathf.Min(focus, start);
+            int limit = target.CharacterLimit;
+            bool singleLine = target.IsSingleLine;
+            var validation = new InputValidation(target);
+            // 未设置校验时，长文本粘贴只需要一次构造和一次插入。
+            var plain = validation.Enabled ? null : new StringBuilder();
+            bool accepted = false;
+            for (int i = 0; i < insertion.Length;)
+            {
+                char first = insertion[i++];
+                if (first == '\0' || (singleLine && (first == '\r' || first == '\n' || first == '\t')) ||
+                    char.IsLowSurrogate(first))
+                {
+                    continue;
+                }
+
+                bool pair = char.IsHighSurrogate(first);
+                if (pair && (i == insertion.Length || !char.IsLowSurrogate(insertion[i])))
+                {
+                    continue;
+                }
+                char second = pair ? insertion[i++] : '\0';
+                if (plain != null)
+                {
+                    if (limit > 0 && text.Length + plain.Length + (pair ? 2 : 1) > limit)
+                    {
+                        break;
+                    }
+                    plain.Append(first);
+                    if (pair) plain.Append(second);
+                    position = start + plain.Length;
+                }
+                else
+                {
+                    // TMP 的 ref 校验器可以覆盖或缩短文本。须检查变换后的长度。
+                    if (!validation.CustomValidator && limit > 0 && text.Length >= limit) break;
+                    // UTF-16 代理对整体提交或整体放弃，不能让校验或长度限制留下半个字符。
+                    string trial = text;
+                    int caret = position;
+                    bool inserted = validation.TryInsert(ref trial, ref caret, first, singleLine);
+                    if (validation.UsesCallback && !validation.CanContinue(target, original)) return false;
+                    if (inserted && pair)
+                    {
+                        inserted = validation.TryInsert(ref trial, ref caret, second, singleLine);
+                        if (validation.UsesCallback && !validation.CanContinue(target, original)) return false;
+                    }
+                    if (validation.UsesCallback)
+                    {
+                        // 自定义校验器可以在本次替换中修改限制。不要为满足新规则截掉未选中的后缀。
+                        limit = target.CharacterLimit;
+                        bool nowSingle = target.IsSingleLine;
+                        if (limit > 0 && text.Length > limit &&
+                            (!validation.CustomValidator || !inserted || trial.Length > limit)) return false;
+                        if (nowSingle && !singleLine)
+                        {
+                            if (HasSingleLineControl(text)) return false;
+                            if (inserted && HasSingleLineControl(trial)) inserted = false;
+                        }
+                        singleLine = nowSingle;
+                    }
+                    if (!inserted || ((pair || validation.CustomValidator) && !IsValidUtf16(trial)) ||
+                        (validation.CustomValidator && (trial.Contains("\0") ||
+                         (singleLine && HasSingleLineControl(trial)))))
+                    {
+                        continue;
+                    }
+                    if (limit > 0 && trial.Length > limit) break;
+                    text = trial;
+                    position = ClampBoundary(text, caret, true);
+                }
+                accepted = true;
+                if (anchor >= start + i) mappedAnchor = position;
+                if (focus >= start + i) mappedFocus = position;
+            }
+
+            if (!target.IsUsable || target.Text != original) return false;
+            // 整次拒绝时保留原选区，但不能保留落在 UTF-16 代理对中间的端点。
+            // 真正的删除操作从一开始就没有插入内容。
+            if (insertion.Length != 0 && !accepted)
+            {
+                target.NormalizeSelection(original);
+                return true;
+            }
+            if (plain != null) text = text.Insert(start, plain.ToString());
+            int insertedEnd = start + insertion.Length;
+            int suffixStart = text.Length - (original.Length - end);
+            if (anchor > insertedEnd) mappedAnchor = suffixStart + (anchor - insertedEnd);
+            if (focus > insertedEnd) mappedFocus = suffixStart + (focus - insertedEnd);
+
+            if (text != original)
+            {
+                target.SetAcceptedText(text, selectionAuthoritative ? mappedAnchor : target.SelectionAnchor,
+                    selectionAuthoritative ? mappedFocus : target.SelectionFocus);
+            }
+            else if (selectionAuthoritative)
+            {
+                target.SetSelection(text, mappedAnchor, mappedFocus);
+            }
+            if (target.IsUsable && target.Text == text) target.RefreshLabel();
             return true;
+        }
+
+        private static int ClampBoundary(string text, int index, bool forward)
+        {
+            index = Mathf.Clamp(index, 0, text.Length);
+            if (index > 0 && index < text.Length && char.IsSurrogatePair(text, index - 1))
+            {
+                return index + (forward ? 1 : -1);
+            }
+            return index;
+        }
+
+        private static bool HasSingleLineControl(string text)
+        {
+            return text.IndexOf('\n') >= 0 || text.IndexOf('\r') >= 0 || text.IndexOf('\t') >= 0;
+        }
+
+        private static bool IsValidUtf16(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (!char.IsSurrogate(text[i])) continue;
+                if (!char.IsSurrogatePair(text, i)) return false;
+                i++;
+            }
+            return true;
+        }
+
+        private static void GetSelectionRange(TextInputTarget target, string text, out int start, out int end)
+        {
+            int anchor = target.SelectionAnchor;
+            int focus = target.SelectionFocus;
+            start = ClampBoundary(text, Mathf.Min(anchor, focus), false);
+            end = anchor == focus ? start : ClampBoundary(text, Mathf.Max(anchor, focus), true);
         }
 
         private static bool PasteIntoTarget(TextInputTarget target, string value)
@@ -887,43 +1221,133 @@ namespace Yvsim.WebGLInput
 
             string pastedText = target.IsSingleLine ? RemoveLineBreaks(value) : value;
             string currentText = target.Text;
-            int anchor = Mathf.Clamp(target.SelectionAnchor, 0, currentText.Length);
-            int focus = Mathf.Clamp(target.SelectionFocus, 0, currentText.Length);
-            int selectionStart = Mathf.Min(anchor, focus);
-            int selectionEnd = Mathf.Max(anchor, focus);
-            target.Text = currentText.Remove(selectionStart, selectionEnd - selectionStart)
+            if (!IsValidUtf16(pastedText)) return false;
+            pastedText = pastedText.Replace("\0", string.Empty);
+            if (target.IsLegacy && target.IsSingleLine) pastedText = pastedText.Replace("\t", string.Empty);
+            GetSelectionRange(target, currentText, out int selectionStart, out int selectionEnd);
+            if (target.IsLegacy && target.CharacterLimit > 0)
+            {
+                // 强制写入仍遵守 UGUI 的字符上限，先为未选中的后缀保留空间。
+                int available = target.CharacterLimit - (currentText.Length - selectionEnd + selectionStart);
+                // 即使清空选区仍超限时，也不能靠截断后缀满足上限。
+                if (available < 0) return false;
+                int length = ClampBoundary(pastedText, available, false);
+                if (length == 0 && pastedText.Length > 0) return false;
+                pastedText = pastedText.Substring(0, length);
+            }
+            string result = currentText.Remove(selectionStart, selectionEnd - selectionStart)
                 .Insert(selectionStart, pastedText);
-
-            int caretPosition = Mathf.Clamp(selectionStart + pastedText.Length, 0, target.Text.Length);
-            target.SelectionAnchor = caretPosition;
-            target.SelectionFocus = caretPosition;
+            int caretPosition = selectionStart + pastedText.Length;
+            // 先写入选区再发送变更通知，避免覆盖监听器调整的选区或新文本。
+            if (result != currentText)
+            {
+                target.SetAcceptedText(result, caretPosition, caretPosition);
+                if (target.IsAlive && target.Text == result) target.RefreshLabel();
+            }
+            else
+            {
+                target.SetSelection(result, caretPosition, caretPosition);
+            }
             return true;
+        }
+
+        internal static void ProcessBrowserInputOwnerChanged(
+            int ownerId,
+            string value,
+            int selectionAnchor,
+            int selectionFocus,
+            int selectionAuthoritative,
+            TextInputTarget currentActiveInput,
+            Action<string, int, int, bool, bool> applyActiveEdit,
+            Action resyncActiveOwner,
+            Action<int, TextInputTarget> resyncParkedOwner)
+        {
+            BrowserInputOwner owner;
+            if (value == null || !BrowserInputOwners.TryGetValue(ownerId, out owner) || !owner.Target.IsAlive)
+            {
+                return;
+            }
+
+            bool active = currentActiveInput != null && currentActiveInput.Represents(owner.Target.Component);
+            if (!owner.Target.IsUsable)
+            {
+                if (!active)
+                {
+                    owner.SyncedText = owner.Target.Text;
+                    resyncParkedOwner?.Invoke(ownerId, owner.Target);
+                }
+                return;
+            }
+
+            // 业务代码已写入新值时，下一帧前到达的旧 select/input 不能覆盖它。
+            // 失焦控件的旧撤销记录也只能基于其最后一次同步的值继续编辑，并把代理回写到业务新值。
+            string currentText = owner.Target.Text;
+            if (currentText != owner.SyncedText)
+            {
+                owner.SyncedText = currentText;
+                if (active)
+                {
+                    resyncActiveOwner?.Invoke();
+                }
+                else
+                {
+                    resyncParkedOwner?.Invoke(ownerId, owner.Target);
+                }
+                return;
+            }
+
+            if (active)
+            {
+                // 位 0 表示选区由 DOM 决定，位 1 表示插入事件可能用相同内容替换选区。
+                applyActiveEdit?.Invoke(
+                    value,
+                    selectionAnchor,
+                    selectionFocus,
+                    (selectionAuthoritative & 1) != 0,
+                    (selectionAuthoritative & 2) != 0);
+                if (owner.Target.IsAlive)
+                {
+                    owner.SyncedText = owner.Target.Text;
+                }
+                return;
+            }
+
+            // 浏览器原生 undo/redo 可以作用于失焦控件，必须写回历史所属组件。
+            TryApplyBrowserTextInputToComponent(owner.Target.Component, value, selectionAnchor, selectionFocus, true);
+            if (!owner.Target.IsAlive)
+            {
+                return;
+            }
+
+            string acceptedText = owner.Target.Text;
+            owner.SyncedText = acceptedText;
+            if (acceptedText != value)
+            {
+                resyncParkedOwner?.Invoke(ownerId, owner.Target);
+            }
         }
 
         private static bool TryGetSelectedText(TextInputTarget target, out string value)
         {
-            if (target == null || !target.IsAlive)
+            if (target == null || !target.IsAlive || target.IsPassword)
             {
                 value = null;
                 return false;
             }
 
             string text = target.Text;
-            int anchor = Mathf.Clamp(target.SelectionAnchor, 0, text.Length);
-            int focus = Mathf.Clamp(target.SelectionFocus, 0, text.Length);
-            if (anchor == focus)
+            GetSelectionRange(target, text, out int start, out int end);
+            if (start == end)
             {
                 value = null;
                 return false;
             }
 
-            int start = Mathf.Min(anchor, focus);
-            int end = Mathf.Max(anchor, focus);
             value = text.Substring(start, end - start);
             return true;
         }
 
-        private static bool TryResolveSelectedInput(out TextInputTarget target)
+        private static bool TryResolveSelectedInput(out TextInputTarget target, TextInputTarget reusableTarget = null)
         {
             target = null;
             GameObject selectedObject = EventSystemReflection.GetCurrentSelectedGameObject();
@@ -932,42 +1356,53 @@ namespace Yvsim.WebGLInput
                 return false;
             }
 
-            Component component = FindInputComponentInParents(selectedObject.transform, TmpInputReflection.InputType);
-            if (component != null && TryCreateTarget(component, out target) && target.IsUsable)
+            // 同一层优先 TMP，但不能让父级的 TMP 抢走子级 UGUI 的选区。
+            Type tmpType = TmpInputReflection.InputType;
+            Type legacyType = LegacyInputReflection.InputType;
+            for (Transform cursor = selectedObject.transform; cursor != null; cursor = cursor.parent)
             {
-                return true;
-            }
+                if (tmpType != null && TryResolveTargetOnTransform(cursor, tmpType, false, reusableTarget, out target))
+                {
+                    return true;
+                }
 
-            component = FindInputComponentInParents(selectedObject.transform, LegacyInputReflection.InputType);
-            if (component != null && TryCreateTarget(component, out target) && target.IsUsable)
-            {
-                return true;
+                if (legacyType != null && TryResolveTargetOnTransform(cursor, legacyType, true, reusableTarget, out target))
+                {
+                    return true;
+                }
             }
 
             target = null;
             return false;
         }
 
-        private static Component FindInputComponentInParents(Transform start, Type componentType)
+        private static bool TryResolveTargetOnTransform(
+            Transform cursor,
+            Type componentType,
+            bool isLegacy,
+            TextInputTarget reusableTarget,
+            out TextInputTarget target)
         {
-            if (componentType == null)
+            target = null;
+            Component component = cursor.GetComponent(componentType);
+            if (component == null)
             {
-                return null;
+                return false;
             }
 
-            Transform cursor = start;
-            while (cursor != null)
+            if (reusableTarget != null && reusableTarget.Represents(component))
             {
-                Component component = cursor.gameObject.GetComponent(componentType);
-                if (component != null)
+                if (!reusableTarget.HasRequiredApi || !reusableTarget.IsUsable)
                 {
-                    return component;
+                    return false;
                 }
 
-                cursor = cursor.parent;
+                target = reusableTarget;
+                return true;
             }
 
-            return null;
+            target = new TextInputTarget(component, isLegacy);
+            return target.HasRequiredApi && target.IsUsable;
         }
 
         private static bool TryCreateTarget(Component component, out TextInputTarget target)
@@ -1028,24 +1463,55 @@ namespace Yvsim.WebGLInput
             }
         }
 
-        private static Rect GetScreenRect(RectTransform rectTransform)
+        internal static Rect ComputeScreenRect(RectTransform rectTransform, ref Canvas cachedCanvas)
         {
             if (rectTransform == null)
             {
                 return new Rect(0f, 0f, 1f, 1f);
             }
 
-            Canvas canvas = rectTransform.GetComponentInParent<Canvas>();
-            Camera eventCamera = null;
-            if (canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay)
+            if (cachedCanvas == null || !cachedCanvas.isActiveAndEnabled ||
+                !rectTransform.IsChildOf(cachedCanvas.transform))
             {
-                eventCamera = canvas.worldCamera;
+                cachedCanvas = rectTransform.GetComponentInParent<Canvas>();
+                // GetComponentInParent 仍会返回禁用的组件，按 uGUI 的规则继续查找有效画布。
+                while (cachedCanvas != null && !cachedCanvas.isActiveAndEnabled)
+                {
+                    Transform parent = cachedCanvas.transform.parent;
+                    cachedCanvas = parent != null ? parent.GetComponentInParent<Canvas>() : null;
+                }
+            }
+
+            Canvas rootCanvas = cachedCanvas != null && cachedCanvas.rootCanvas != null
+                ? cachedCanvas.rootCanvas
+                : cachedCanvas;
+            Camera eventCamera = null;
+            if (rootCanvas != null && rootCanvas.renderMode != RenderMode.ScreenSpaceOverlay)
+            {
+                // 与 GraphicRaycaster 一致，未绑定相机的屏幕空间画布直接使用屏幕坐标。
+                eventCamera = rootCanvas.worldCamera;
+                if (eventCamera == null && rootCanvas.renderMode == RenderMode.WorldSpace)
+                {
+                    eventCamera = Camera.main;
+                }
             }
 
             rectTransform.GetWorldCorners(InputWorldCorners);
-            Vector2 bottomLeft = RectTransformUtility.WorldToScreenPoint(eventCamera, InputWorldCorners[0]);
-            Vector2 topRight = RectTransformUtility.WorldToScreenPoint(eventCamera, InputWorldCorners[2]);
-            return Rect.MinMaxRect(bottomLeft.x, bottomLeft.y, topRight.x, topRight.y);
+            Vector2 first = RectTransformUtility.WorldToScreenPoint(eventCamera, InputWorldCorners[0]);
+            float minX = first.x;
+            float maxX = first.x;
+            float minY = first.y;
+            float maxY = first.y;
+            for (int i = 1; i < 4; i++)
+            {
+                Vector2 point = RectTransformUtility.WorldToScreenPoint(eventCamera, InputWorldCorners[i]);
+                if (point.x < minX) minX = point.x;
+                if (point.x > maxX) maxX = point.x;
+                if (point.y < minY) minY = point.y;
+                if (point.y > maxY) maxY = point.y;
+            }
+
+            return Rect.MinMaxRect(minX, minY, maxX, maxY);
         }
 
         private static bool Approximately(Rect first, Rect second)
@@ -1088,10 +1554,105 @@ namespace Yvsim.WebGLInput
             return StrictUtf8.GetString(bytes);
         }
 
-        private sealed class TextInputTarget
+        // 保持与两种输入框 Append 的校验优先级一致，不引入 UGUI/TMP 程序集硬依赖。
+        private sealed class InputValidation
+        {
+            private readonly Component input;
+            private readonly Delegate onValidate;
+            private readonly PropertyInfo callback;
+            private readonly bool focused;
+            private readonly int anchor;
+            private readonly int focus;
+            private readonly GameObject selected;
+            private readonly string mode;
+            private readonly MethodInfo validate;
+            private readonly UnityEngine.Object validator;
+
+            public InputValidation(TextInputTarget target)
+            {
+                input = target.Component;
+                bool legacy = target.IsLegacy;
+                callback = legacy ? LegacyInputReflection.OnValidateProperty : TmpInputReflection.OnValidateProperty;
+                PropertyInfo validation = legacy ? LegacyInputReflection.ValidationProperty : TmpInputReflection.ValidationProperty;
+                onValidate = callback?.GetValue(input, null) as Delegate;
+                mode = onValidate == null ? validation?.GetValue(input, null)?.ToString() : null;
+                if (CustomValidator)
+                {
+                    validator = TmpInputReflection.ValidatorProperty?.GetValue(input, null) as UnityEngine.Object;
+                    validate = TmpInputReflection.CustomValidateMethod;
+                }
+                else
+                {
+                    validate = legacy ? LegacyInputReflection.ValidateMethod : TmpInputReflection.ValidateMethod;
+                }
+                if (UsesCallback)
+                {
+                    focused = target.IsFocused;
+                    anchor = target.SelectionAnchor;
+                    focus = target.SelectionFocus;
+                    selected = EventSystemReflection.GetCurrentSelectedGameObject();
+                }
+            }
+
+            // 校验器可同步切焦、改写文字、替换自身，甚至销毁组件。每次调用后都要
+            // 确认编辑仍属于原会话；原本就失焦的历史撤销不要求输入框重新获得焦点。
+            public bool CanContinue(TextInputTarget target, string original)
+            {
+                if (!target.IsUsable || target.Text != original || target.IsFocused != focused ||
+                    target.SelectionAnchor != anchor || target.SelectionFocus != focus ||
+                    EventSystemReflection.GetCurrentSelectedGameObject() != selected ||
+                    (callback?.GetValue(input, null) as Delegate) != onValidate) return false;
+
+                return !CustomValidator || (validator != null &&
+                    TmpInputReflection.ValidationProperty != null &&
+                    TmpInputReflection.ValidatorProperty != null &&
+                    TmpInputReflection.ValidationProperty.GetValue(input, null)?.ToString() == mode &&
+                    (TmpInputReflection.ValidatorProperty.GetValue(input, null) as UnityEngine.Object) == validator);
+            }
+
+            public bool CustomValidator => mode == "CustomValidator";
+            public bool UsesCallback => onValidate != null || CustomValidator;
+            public bool Enabled => onValidate != null || (mode != null && mode != "None");
+
+            public bool TryInsert(ref string text, ref int position, char character, bool singleLine)
+            {
+                if (input == null) return false;
+                object[] args = { text, position, character };
+                if (CustomValidator)
+                {
+                    // TMP_InputField.Validate 会立即改动控件。直接调用 validator，在副本上
+                    // 检查 ref text / ref pos 后再提交，避免拒绝或超长时丢失原选区。
+                    if (validator == null || validate == null || (char)validate.Invoke(validator, args) == '\0')
+                    {
+                        return false;
+                    }
+                    text = (string)args[0];
+                    position = (int)args[1];
+                    return text != null && position >= 0 && position <= text.Length;
+                }
+
+                // text 已移除选中部分。若剩余文本以负号开头，旧选区触及起点也不代表
+                // 该负号被选中。不要在它前面插入数字或另一个负号。
+                if (mode == "Integer" || mode == "Decimal")
+                {
+                    if (position == 0 && text.Length > 0 && text[0] == '-') return false;
+                    if (character == '-' && position != 0) return false;
+                }
+                if (onValidate == null && validate == null) return false;
+                char result = (char)(onValidate != null ? onValidate.DynamicInvoke(args) : validate.Invoke(input, args));
+                if (result == '\0' || (singleLine && (result == '\n' || result == '\r' || result == '\t')) ||
+                    (char.IsSurrogate(result) && !char.IsSurrogate(character))) return false;
+                text = text.Insert(position, result.ToString());
+                position++;
+                return true;
+            }
+        }
+
+        internal sealed class TextInputTarget
         {
             private readonly Component input;
             private readonly bool isLegacy;
+            private Canvas cachedCanvas;
 
             public TextInputTarget(Component input, bool isLegacy)
             {
@@ -1099,10 +1660,21 @@ namespace Yvsim.WebGLInput
                 this.isLegacy = isLegacy;
             }
 
+            public Rect GetScreenRect()
+            {
+                return ComputeScreenRect(RectTransform, ref cachedCanvas);
+            }
+
             public Component Component
             {
                 get { return input; }
             }
+
+            public bool IsLegacy => isLegacy;
+
+            public int CharacterLimit => GetInt(isLegacy
+                ? LegacyInputReflection.CharacterLimitProperty
+                : TmpInputReflection.CharacterLimitProperty);
 
             public bool IsAlive
             {
@@ -1119,8 +1691,11 @@ namespace Yvsim.WebGLInput
                 get
                 {
                     Behaviour behaviour = Component as Behaviour;
-                    return IsAlive && behaviour != null && behaviour.isActiveAndEnabled &&
-                           GetBool(InteractableProperty, false) && !IsReadOnly;
+                    MethodInfo interactable = isLegacy
+                        ? LegacyInputReflection.IsInteractableMethod
+                        : TmpInputReflection.IsInteractableMethod;
+                    return IsAlive && behaviour != null && behaviour.isActiveAndEnabled && !IsReadOnly &&
+                           interactable != null && (bool)interactable.Invoke(input, null);
                 }
             }
 
@@ -1162,16 +1737,22 @@ namespace Yvsim.WebGLInput
                 get { return LineMode == SingleLineMode; }
             }
 
+            public bool IsPassword
+            {
+                get
+                {
+                    object value = GetValue(InputTypeProperty);
+                    return value != null &&
+                           string.Equals(value.ToString(), "Password", StringComparison.Ordinal);
+                }
+            }
+
             public string Text
             {
                 get
                 {
                     string value = GetValue(TextProperty) as string;
                     return value ?? string.Empty;
-                }
-                set
-                {
-                    SetValue(TextProperty, value);
                 }
             }
 
@@ -1185,6 +1766,62 @@ namespace Yvsim.WebGLInput
                 {
                     SetValue(AnchorProperty, value);
                 }
+            }
+
+            public void NormalizeSelection(string text)
+            {
+                int anchor = SelectionAnchor;
+                int focus = SelectionFocus;
+                if (anchor != ClampBoundary(text, anchor, anchor > focus) ||
+                    focus != ClampBoundary(text, focus, focus > anchor))
+                {
+                    SetSelection(text, anchor, focus);
+                }
+            }
+
+            public void SetSelection(string text, int anchor, int focus)
+            {
+                SelectionAnchor = ClampBoundary(text, anchor, anchor > focus);
+                SelectionFocus = ClampBoundary(text, focus, focus > anchor);
+            }
+
+            public void SetAcceptedText(string value, int anchor, int focus)
+            {
+                // UGUI 的 text 和 SetTextWithoutNotify 都会从头校验整串。按原生 Insert
+                // 的顺序写入文本和选区，再发一次通知，避免覆盖业务回调设置的新光标。
+                if (isLegacy)
+                {
+                    if (LegacyInputReflection.TextField == null ||
+                        LegacyInputReflection.SendOnValueChangedMethod == null)
+                    {
+                        SetValue(TextProperty, value);
+                        SetSelection(value, anchor, focus);
+                        return;
+                    }
+
+                    LegacyInputReflection.TextField.SetValue(input, value);
+                }
+                else
+                {
+                    if (TmpInputReflection.SetTextWithoutNotifyMethod == null ||
+                        TmpInputReflection.SendOnValueChangedMethod == null)
+                    {
+                        SetValue(TextProperty, value);
+                        SetSelection(value, anchor, focus);
+                        return;
+                    }
+#if UNITY_EDITOR
+                    // TMP 3.0 在非播放模式下即使 SetTextWithoutNotify 也会触发通知。
+                    if (!Application.isPlaying && TmpInputReflection.TextField != null)
+                        TmpInputReflection.TextField.SetValue(input, value);
+                    else
+#endif
+                        TmpInputReflection.SetTextWithoutNotifyMethod.Invoke(input, new object[] { value });
+                }
+                SetSelection(value, anchor, focus);
+                MethodInfo notify = isLegacy ? LegacyInputReflection.SendOnValueChangedMethod
+                                             : TmpInputReflection.SendOnValueChangedMethod;
+                notify.Invoke(input, null);
             }
 
             public int SelectionFocus
@@ -1254,28 +1891,51 @@ namespace Yvsim.WebGLInput
                         method = MoveDownMethod;
                         arguments = new object[] { shift };
                         break;
+                    case 4:
+                        method = MoveHomeMethod;
+                        arguments = isLegacy
+                            ? new object[] { shift }
+                            : new object[] { shift, controlOrMeta };
+                        break;
+                    case 5:
+                        method = MoveEndMethod;
+                        arguments = isLegacy
+                            ? new object[] { shift }
+                            : new object[] { shift, controlOrMeta };
+                        break;
                     default:
                         return false;
                 }
 
-                if (input == null)
+                if (!IsUsable)
                 {
                     return false;
                 }
 
                 int previousAnchor = SelectionAnchor;
                 int previousFocus = SelectionFocus;
-                if (method != null)
+                bool hasLayout = PrepareNavigationLayout();
+                bool canInvokeNative = method != null &&
+                                       (hasLayout || (isLegacy && direction != 2 && direction != 3));
+                if (canInvokeNative)
                 {
                     try
                     {
-                        RefreshLabel();
                         method.Invoke(input, arguments);
-                        RefreshLabel();
-                        if (SelectionAnchor != previousAnchor || SelectionFocus != previousFocus)
+                        // UGUI/TMP 移动不能停在 UTF-16 代理对或 CRLF 中间。
+                        string text = Text;
+                        int anchor = SelectionAnchor;
+                        int focus = SelectionFocus;
+                        bool forward = direction == 1 || direction == 3 || direction == 5;
+                        int clampedAnchor = ClampNavigationBoundary(text, anchor, forward, direction);
+                        int clampedFocus = ClampNavigationBoundary(text, focus, forward, direction);
+                        if (clampedFocus != focus || clampedAnchor != anchor)
                         {
-                            return true;
+                            SelectionAnchor = clampedAnchor;
+                            SelectionFocus = clampedFocus;
                         }
+                        RefreshLabel();
+                        return true;
                     }
                     catch (TargetInvocationException)
                     {
@@ -1285,6 +1945,93 @@ namespace Yvsim.WebGLInput
                 ApplyFallbackNavigation(direction, shift, controlOrMeta, previousAnchor, previousFocus);
                 RefreshLabel();
                 return true;
+            }
+
+            private static int ClampNavigationBoundary(string text, int index, bool forward, int direction)
+            {
+                int clamped = ClampBoundary(text, index, forward);
+                if (clamped > 0 && clamped < text.Length &&
+                    text[clamped - 1] == '\r' && text[clamped] == '\n')
+                {
+                    clamped += direction == 1 ? 1 : -1;
+                }
+
+                return clamped;
+            }
+
+            private bool PrepareNavigationLayout()
+            {
+                RefreshLabel();
+                if (isLegacy)
+                {
+                    UnityEngine.Object legacyText = GetValue(LegacyInputReflection.TextComponentProperty) as UnityEngine.Object;
+                    if (legacyText == null || LegacyInputReflection.TextFontProperty == null)
+                    {
+                        return false;
+                    }
+
+                    UnityEngine.Object font = LegacyInputReflection.TextFontProperty.GetValue(legacyText, null) as UnityEngine.Object;
+                    return font != null;
+                }
+
+                UnityEngine.Object tmpText = GetValue(TmpInputReflection.TextComponentProperty) as UnityEngine.Object;
+                if (tmpText == null ||
+                    TmpInputReflection.TmpFontProperty == null ||
+                    TmpInputReflection.TmpCanvasProperty == null ||
+                    TmpInputReflection.TmpTextInfoProperty == null ||
+                    TmpInputReflection.TmpForceMeshUpdateMethod == null)
+                {
+                    return false;
+                }
+
+                UnityEngine.Object tmpFont = TmpInputReflection.TmpFontProperty.GetValue(tmpText, null) as UnityEngine.Object;
+                UnityEngine.Object tmpCanvas = TmpInputReflection.TmpCanvasProperty.GetValue(tmpText, null) as UnityEngine.Object;
+                if (tmpFont == null || tmpCanvas == null)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    TmpInputReflection.TmpForceMeshUpdateMethod.Invoke(tmpText, new object[] { false, false });
+                    object textInfo = TmpInputReflection.TmpTextInfoProperty.GetValue(tmpText, null);
+                    if (textInfo == null ||
+                        TmpInputReflection.TmpCharacterCountField == null ||
+                        TmpInputReflection.TmpLineCountField == null)
+                    {
+                        return false;
+                    }
+
+                    int charCount = (int)TmpInputReflection.TmpCharacterCountField.GetValue(textInfo);
+                    int lineCount = (int)TmpInputReflection.TmpLineCountField.GetValue(textInfo);
+                    if (charCount <= 0 || lineCount <= 0)
+                    {
+                        return false;
+                    }
+
+                    // TMP 修改 selectionStringAnchorPosition/FocusPosition 后只置 m_IsCaretPositionDirty，
+                    // 等渲染阶段才刷新 caretPositionInternal。同帧紧接着按键导航前必须先同步字形索引。
+                    if (TmpInputReflection.GetCaretPositionFromStringIndexMethod != null &&
+                        TmpInputReflection.InternalCaretProperty != null &&
+                        TmpInputReflection.InternalCaretSelectProperty != null)
+                    {
+                        int anchorCaret = (int)TmpInputReflection.GetCaretPositionFromStringIndexMethod.Invoke(
+                            input,
+                            new object[] { SelectionAnchor });
+                        int focusCaret = (int)TmpInputReflection.GetCaretPositionFromStringIndexMethod.Invoke(
+                            input,
+                            new object[] { SelectionFocus });
+                        TmpInputReflection.InternalCaretProperty.SetValue(input, anchorCaret, null);
+                        TmpInputReflection.InternalCaretSelectProperty.SetValue(input, focusCaret, null);
+                        TmpInputReflection.CaretPositionDirtyField?.SetValue(input, false);
+                    }
+
+                    return true;
+                }
+                catch (TargetInvocationException)
+                {
+                    return false;
+                }
             }
 
             public bool TryProcessEnterKey(bool keypadEnter, int modifierFlags, out bool finished)
@@ -1449,7 +2196,7 @@ namespace Yvsim.WebGLInput
                 int focus = Mathf.Clamp(previousFocus, 0, textLength);
                 int position;
 
-                if (!shift && anchor != focus)
+                if (!shift && anchor != focus && direction <= 3)
                 {
                     position = direction == 0 || direction == 2
                         ? Mathf.Min(anchor, focus)
@@ -1471,13 +2218,27 @@ namespace Yvsim.WebGLInput
                         case 3:
                             position = FindVerticalPosition(value, focus, 1);
                             break;
+                        case 4:
+                            position = controlOrMeta || isLegacy
+                                ? 0
+                                : FindLineStartPosition(value, focus);
+                            break;
+                        case 5:
+                            position = controlOrMeta || isLegacy
+                                ? textLength
+                                : FindLineEndPosition(value, focus);
+                            break;
                         default:
                             position = focus;
                             break;
                     }
                 }
 
-                position = Mathf.Clamp(position, 0, textLength);
+                position = ClampNavigationBoundary(
+                    value,
+                    position,
+                    direction == 1 || direction == 3 || direction == 5,
+                    direction);
                 if (shift)
                 {
                     SelectionAnchor = anchor;
@@ -1544,6 +2305,35 @@ namespace Yvsim.WebGLInput
                     : position + 1;
             }
 
+            private static int FindLineStartPosition(string value, int position)
+            {
+                if (position <= 0 || value.Length == 0)
+                {
+                    return 0;
+                }
+
+                int lineStart = value.LastIndexOf('\n', Mathf.Min(position - 1, value.Length - 1));
+                return lineStart < 0 ? 0 : lineStart + 1;
+            }
+
+            private static int FindLineEndPosition(string value, int position)
+            {
+                if (value.Length == 0)
+                {
+                    return 0;
+                }
+
+                int lineStart = FindLineStartPosition(value, position);
+                int lineEnd = value.IndexOf('\n', Mathf.Clamp(position, 0, value.Length));
+                int contentEnd = lineEnd < 0 ? value.Length : lineEnd;
+                if (contentEnd > lineStart && value[contentEnd - 1] == '\r')
+                {
+                    contentEnd--;
+                }
+
+                return contentEnd;
+            }
+
             private static int FindVerticalPosition(string value, int position, int direction)
             {
                 if (value.Length == 0)
@@ -1607,14 +2397,14 @@ namespace Yvsim.WebGLInput
                 get { return isLegacy ? LegacyInputReflection.IsFocusedProperty : TmpInputReflection.IsFocusedProperty; }
             }
 
-            private PropertyInfo InteractableProperty
-            {
-                get { return isLegacy ? LegacyInputReflection.InteractableProperty : TmpInputReflection.InteractableProperty; }
-            }
-
             private PropertyInfo LineTypeProperty
             {
                 get { return isLegacy ? LegacyInputReflection.LineTypeProperty : TmpInputReflection.LineTypeProperty; }
+            }
+
+            private PropertyInfo InputTypeProperty
+            {
+                get { return isLegacy ? LegacyInputReflection.InputTypeProperty : TmpInputReflection.InputTypeProperty; }
             }
 
             private PropertyInfo AnchorProperty
@@ -1645,6 +2435,16 @@ namespace Yvsim.WebGLInput
             private MethodInfo MoveDownMethod
             {
                 get { return isLegacy ? LegacyInputReflection.MoveDownMethod : TmpInputReflection.MoveDownMethod; }
+            }
+
+            private MethodInfo MoveHomeMethod
+            {
+                get { return isLegacy ? LegacyInputReflection.MoveTextStartMethod : TmpInputReflection.MoveToStartOfLineMethod; }
+            }
+
+            private MethodInfo MoveEndMethod
+            {
+                get { return isLegacy ? LegacyInputReflection.MoveTextEndMethod : TmpInputReflection.MoveToEndOfLineMethod; }
             }
 
             private MethodInfo ForceLabelUpdateMethod
@@ -1711,6 +2511,8 @@ namespace Yvsim.WebGLInput
         private static class WebGLKeyboardCapture
         {
             private static readonly PropertyInfo CaptureProperty = FindCaptureProperty();
+            private static readonly Func<bool> CaptureGetter = CreateGetter(CaptureProperty);
+            private static readonly Action<bool> CaptureSetter = CreateSetter(CaptureProperty);
             private static bool hasProjectValue;
             private static bool projectValue;
 
@@ -1724,13 +2526,17 @@ namespace Yvsim.WebGLInput
                     return;
                 }
 
+                bool current = Read();
                 if (!hasProjectValue)
                 {
-                    projectValue = Read();
+                    projectValue = current;
                     hasProjectValue = true;
                 }
 
-                CaptureProperty.SetValue(null, false, null);
+                if (current)
+                {
+                    Write(false);
+                }
             }
 
             /// <summary>
@@ -1744,7 +2550,7 @@ namespace Yvsim.WebGLInput
                 }
 
                 hasProjectValue = false;
-                CaptureProperty.SetValue(null, projectValue, null);
+                Write(projectValue);
             }
 
             /// <summary>
@@ -1757,6 +2563,11 @@ namespace Yvsim.WebGLInput
 
             private static bool Read()
             {
+                if (CaptureGetter != null)
+                {
+                    return CaptureGetter();
+                }
+
                 if (CaptureProperty == null || !CaptureProperty.CanRead)
                 {
                     // 读不到时按 Unity 自身的默认值 true 处理。
@@ -1765,6 +2576,53 @@ namespace Yvsim.WebGLInput
 
                 object value = CaptureProperty.GetValue(null, null);
                 return !(value is bool) || (bool)value;
+            }
+
+            private static void Write(bool value)
+            {
+                if (CaptureSetter != null)
+                {
+                    CaptureSetter(value);
+                    return;
+                }
+
+                CaptureProperty.SetValue(null, value, null);
+            }
+
+            private static Func<bool> CreateGetter(PropertyInfo property)
+            {
+                MethodInfo getter = property != null ? property.GetGetMethod() : null;
+                if (getter == null)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter, false);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static Action<bool> CreateSetter(PropertyInfo property)
+            {
+                MethodInfo setter = property != null ? property.GetSetMethod() : null;
+                if (setter == null)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return (Action<bool>)Delegate.CreateDelegate(typeof(Action<bool>), setter, false);
+                }
+                catch
+                {
+                    return null;
+                }
             }
 
             private static PropertyInfo FindCaptureProperty()
@@ -2352,8 +3210,17 @@ namespace Yvsim.WebGLInput
             public static readonly PropertyInfo TextProperty = GetProperty("text");
             public static readonly PropertyInfo ReadOnlyProperty = GetProperty("readOnly");
             public static readonly PropertyInfo IsFocusedProperty = GetProperty("isFocused");
-            public static readonly PropertyInfo InteractableProperty = GetProperty("interactable");
+            public static readonly MethodInfo IsInteractableMethod = GetPublicMethod("IsInteractable");
+            public static readonly PropertyInfo CharacterLimitProperty = GetProperty("characterLimit");
+            public static readonly PropertyInfo OnValidateProperty = GetProperty("onValidateInput");
+            public static readonly PropertyInfo ValidationProperty = GetProperty("characterValidation");
+            public static readonly MethodInfo ValidateMethod = GetNavigationMethod("Validate", typeof(string), typeof(int), typeof(char));
+            public static readonly FieldInfo TextField = CachedInputType?.GetField("m_Text", BindingFlags.Instance | BindingFlags.NonPublic);
+            public static readonly MethodInfo SendOnValueChangedMethod = GetNonPublicMethod("SendOnValueChanged");
             public static readonly PropertyInfo LineTypeProperty = GetProperty("lineType");
+            public static readonly PropertyInfo InputTypeProperty = GetProperty("inputType");
+            public static readonly PropertyInfo TextComponentProperty = GetProperty("textComponent");
+            public static readonly PropertyInfo TextFontProperty = TextComponentProperty?.PropertyType.GetProperty("font", BindingFlags.Instance | BindingFlags.Public);
             public static readonly PropertyInfo AnchorProperty = GetProperty("selectionAnchorPosition");
             public static readonly PropertyInfo FocusProperty = GetProperty("selectionFocusPosition");
             public static readonly PropertyInfo CaretWidthProperty = GetProperty("caretWidth");
@@ -2362,6 +3229,8 @@ namespace Yvsim.WebGLInput
             public static readonly MethodInfo MoveRightMethod = GetNavigationMethod("MoveRight", typeof(bool), typeof(bool));
             public static readonly MethodInfo MoveUpMethod = GetNavigationMethod("MoveUp", typeof(bool));
             public static readonly MethodInfo MoveDownMethod = GetNavigationMethod("MoveDown", typeof(bool));
+            public static readonly MethodInfo MoveTextStartMethod = GetPublicMethod("MoveTextStart", typeof(bool));
+            public static readonly MethodInfo MoveTextEndMethod = GetPublicMethod("MoveTextEnd", typeof(bool));
             public static readonly MethodInfo ForceLabelUpdateMethod = GetPublicMethod("ForceLabelUpdate");
             public static readonly MethodInfo ProcessEventMethod = GetPublicMethod("ProcessEvent", typeof(Event));
             public static readonly MethodInfo SendOnSubmitMethod = GetNonPublicMethod("SendOnSubmit");
@@ -2377,7 +3246,7 @@ namespace Yvsim.WebGLInput
                 get
                 {
                     return CachedInputType != null && TextProperty != null && ReadOnlyProperty != null &&
-                           IsFocusedProperty != null && InteractableProperty != null && LineTypeProperty != null &&
+                           IsFocusedProperty != null && IsInteractableMethod != null && LineTypeProperty != null &&
                            AnchorProperty != null && FocusProperty != null;
                 }
             }
@@ -2438,8 +3307,32 @@ namespace Yvsim.WebGLInput
             public static readonly PropertyInfo TextProperty = GetProperty("text");
             public static readonly PropertyInfo ReadOnlyProperty = GetProperty("readOnly");
             public static readonly PropertyInfo IsFocusedProperty = GetProperty("isFocused");
-            public static readonly PropertyInfo InteractableProperty = GetProperty("interactable");
+            public static readonly MethodInfo IsInteractableMethod = GetPublicMethod("IsInteractable");
+            public static readonly PropertyInfo CharacterLimitProperty = GetProperty("characterLimit");
+            public static readonly PropertyInfo OnValidateProperty = GetProperty("onValidateInput");
+            public static readonly PropertyInfo ValidationProperty = GetProperty("characterValidation");
+            public static readonly MethodInfo ValidateMethod = GetNavigationMethod("Validate", typeof(string), typeof(int), typeof(char));
+            public static readonly PropertyInfo ValidatorProperty = GetProperty("inputValidator");
+            public static readonly MethodInfo CustomValidateMethod = ValidatorProperty?.PropertyType.GetMethod(
+                "Validate", new[] { typeof(string).MakeByRefType(), typeof(int).MakeByRefType(), typeof(char) });
             public static readonly PropertyInfo LineTypeProperty = GetProperty("lineType");
+            public static readonly PropertyInfo InputTypeProperty = GetProperty("inputType");
+            public static readonly PropertyInfo TextComponentProperty = GetProperty("textComponent");
+            public static readonly PropertyInfo TmpFontProperty = TextComponentProperty?.PropertyType.GetProperty("font", BindingFlags.Instance | BindingFlags.Public);
+            public static readonly PropertyInfo TmpCanvasProperty = TextComponentProperty?.PropertyType.GetProperty("canvas", BindingFlags.Instance | BindingFlags.Public);
+            public static readonly PropertyInfo TmpTextInfoProperty = TextComponentProperty?.PropertyType.GetProperty("textInfo", BindingFlags.Instance | BindingFlags.Public);
+            public static readonly MethodInfo TmpForceMeshUpdateMethod = TextComponentProperty?.PropertyType.GetMethod(
+                "ForceMeshUpdate",
+                BindingFlags.Instance | BindingFlags.Public,
+                null,
+                new[] { typeof(bool), typeof(bool) },
+                null);
+            public static readonly FieldInfo TmpCharacterCountField = TmpTextInfoProperty?.PropertyType.GetField("characterCount", BindingFlags.Instance | BindingFlags.Public);
+            public static readonly FieldInfo TmpLineCountField = TmpTextInfoProperty?.PropertyType.GetField("lineCount", BindingFlags.Instance | BindingFlags.Public);
+            public static readonly FieldInfo CaretPositionDirtyField = CachedInputType?.GetField("m_IsCaretPositionDirty", BindingFlags.Instance | BindingFlags.NonPublic);
+            public static readonly PropertyInfo InternalCaretProperty = CachedInputType?.GetProperty("caretPositionInternal", BindingFlags.Instance | BindingFlags.NonPublic);
+            public static readonly PropertyInfo InternalCaretSelectProperty = CachedInputType?.GetProperty("caretSelectPositionInternal", BindingFlags.Instance | BindingFlags.NonPublic);
+            public static readonly MethodInfo GetCaretPositionFromStringIndexMethod = GetNavigationMethod("GetCaretPositionFromStringIndex", typeof(int));
             public static readonly PropertyInfo AnchorProperty = GetFirstProperty(
                 "selectionStringAnchorPosition",
                 "selectionAnchorPosition");
@@ -2451,9 +3344,16 @@ namespace Yvsim.WebGLInput
             public static readonly MethodInfo MoveRightMethod = GetNavigationMethod("MoveRight", typeof(bool), typeof(bool));
             public static readonly MethodInfo MoveUpMethod = GetNavigationMethod("MoveUp", typeof(bool));
             public static readonly MethodInfo MoveDownMethod = GetNavigationMethod("MoveDown", typeof(bool));
+            public static readonly MethodInfo MoveToStartOfLineMethod = GetPublicMethod("MoveToStartOfLine", typeof(bool), typeof(bool));
+            public static readonly MethodInfo MoveToEndOfLineMethod = GetPublicMethod("MoveToEndOfLine", typeof(bool), typeof(bool));
             public static readonly MethodInfo ForceLabelUpdateMethod = GetPublicMethod("ForceLabelUpdate");
             public static readonly MethodInfo ProcessEventMethod = GetPublicMethod("ProcessEvent", typeof(Event));
             public static readonly MethodInfo SendOnSubmitMethod = GetNonPublicMethod("SendOnSubmit");
+#if UNITY_EDITOR
+            public static readonly FieldInfo TextField = CachedInputType?.GetField("m_Text", BindingFlags.Instance | BindingFlags.NonPublic);
+#endif
+            public static readonly MethodInfo SetTextWithoutNotifyMethod = GetPublicMethod("SetTextWithoutNotify", typeof(string));
+            public static readonly MethodInfo SendOnValueChangedMethod = GetNonPublicMethod("SendOnValueChanged");
             public static readonly MethodInfo DeactivateInputFieldMethod = GetPublicMethod(
                 "DeactivateInputField",
                 typeof(bool));
@@ -2468,7 +3368,7 @@ namespace Yvsim.WebGLInput
                 get
                 {
                     return CachedInputType != null && TextProperty != null && ReadOnlyProperty != null &&
-                           IsFocusedProperty != null && InteractableProperty != null && LineTypeProperty != null &&
+                           IsFocusedProperty != null && IsInteractableMethod != null && LineTypeProperty != null &&
                            AnchorProperty != null && FocusProperty != null;
                 }
             }

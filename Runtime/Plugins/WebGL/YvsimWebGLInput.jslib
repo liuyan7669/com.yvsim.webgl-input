@@ -11,6 +11,7 @@ var YvsimWebGLInputLibrary = {
     pasteHandler: null,
     copyHandler: null,
     keyHandler: null,
+    listenerCanvas: null,
     canvasPointerDownHandler: null,
     canvasPointerHandler: null,
     windowBlurHandler: null,
@@ -29,6 +30,8 @@ var YvsimWebGLInputLibrary = {
     resizeHandler: null,
     windowFocusHandler: null,
     fullscreenRequestPatches: [],
+    textHost: null,
+    fullscreenRequestId: 0,
     fullscreenWrapper: null,
     fullscreenCanvasParent: null,
     fullscreenCanvasNextSibling: null,
@@ -36,6 +39,7 @@ var YvsimWebGLInputLibrary = {
     singleLineInput: null,
     multiLineInput: null,
     textInputOwnerId: 0,
+    textInputIsPassword: false,
     textInputOwners: {},
     activeTextElement: null,
     activeLineMode: 0,
@@ -45,6 +49,7 @@ var YvsimWebGLInputLibrary = {
     compositionElement: null,
     compositionSessionId: 0,
     compositionStartValue: '',
+    compositionUpdate: null,
     compositionStartAnchor: 0,
     compositionStartFocus: 0,
     inputMutationSerial: 0,
@@ -85,7 +90,8 @@ var YvsimWebGLInputLibrary = {
       }
 
       if (!YvsimWebGLInput.textDecoder) {
-        YvsimWebGLInput.textDecoder = new TextDecoder('utf-8', { fatal: true });
+        // Each buffer is user text. Preserve a leading U+FEFF as part of the value.
+        YvsimWebGLInput.textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
       }
 
       return YvsimWebGLInput.textDecoder.decode(
@@ -93,16 +99,33 @@ var YvsimWebGLInputLibrary = {
       );
     },
 
-    focusActiveTextElement: function () {
+    focusActiveTextElement: function (historyOwner) {
       var element = YvsimWebGLInput.activeTextElement;
-      if (YvsimWebGLInput.canvasPointerInteractionActive ||
+      var focused = document.activeElement;
+      // An undo can move focus to a parked input while Unity owns a drag.
+      // Only reclaim that exact proxy. Never steal focus from the canvas or host.
+      var undoMovedFocus = historyOwner && focused === historyOwner &&
+        YvsimWebGLInput.isManagedTextElement(historyOwner);
+      if ((YvsimWebGLInput.canvasPointerInteractionActive && !undoMovedFocus) ||
           (typeof document.hasFocus === 'function' && !document.hasFocus()) ||
           !element ||
           !document.contains(element) ||
-          document.activeElement === element) {
+          focused === element) {
         return;
       }
 
+      // The Unity selection can outlive a click on another control on the host page.
+      if (focused && focused.isContentEditable &&
+          (focused === document.body || focused === document.documentElement)) return;
+      if (focused && focused !== document.body && focused !== document.documentElement &&
+          focused !== YvsimWebGLInput.getCanvas() && focused !== YvsimWebGLInput.fullscreenWrapper &&
+          !YvsimWebGLInput.isManagedTextElement(focused)) {
+        return;
+      }
+
+      // A host framework may detach and reattach the same subtree between frames.
+      // Its parent looks unchanged, but the lost focus ended the native preedit.
+      YvsimWebGLInput.cancelInterruptedComposition(element);
       try {
         element.focus({ preventScroll: true });
       } catch (exception) {
@@ -122,6 +145,13 @@ var YvsimWebGLInputLibrary = {
       return event.type === 'touchstart';
     },
 
+    getStartingTouch: function (event) {
+      // touches may start with a finger already held outside this Canvas.
+      var list = event.changedTouches && event.changedTouches.length ?
+        event.changedTouches : event.touches;
+      return list && list.length ? list[0] : null;
+    },
+
     beginCanvasPointerInteraction: function (event) {
       if (!YvsimWebGLInput.shouldTrackCanvasPointerDown(event)) {
         return;
@@ -129,6 +159,14 @@ var YvsimWebGLInputLibrary = {
 
       if (YvsimWebGLInput.canvasPointerInteractionActive &&
           !YvsimWebGLInput.canvasPointerReleasePending) {
+        // pointerdown can have detail=0. Its compatibility mousedown carries the
+        // actual click count needed to cancel Unity's single-click drag correction.
+        if (event.type === 'mousedown' && event.detail > 1 &&
+            YvsimWebGLInput.canvasPointerInteractionSource === 'pointer' &&
+            (!YvsimWebGLInput.canvasPointerInteractionPointerType ||
+             YvsimWebGLInput.canvasPointerInteractionPointerType === 'mouse')) {
+          YvsimWebGLInput.notifyCanvasPointerDown(event);
+        }
         return;
       }
 
@@ -138,10 +176,11 @@ var YvsimWebGLInputLibrary = {
       YvsimWebGLInput.canvasPointerInteractionSource =
         event.type === 'pointerdown' ? 'pointer' :
         (event.type === 'mousedown' ? 'mouse' : 'touch');
+      var touch = event.type === 'touchstart' ? YvsimWebGLInput.getStartingTouch(event) : null;
       YvsimWebGLInput.canvasPointerInteractionPointerId =
         event.type === 'pointerdown' && typeof event.pointerId !== 'undefined'
           ? event.pointerId
-          : null;
+          : (touch && typeof touch.identifier === 'number' ? touch.identifier : null);
       YvsimWebGLInput.canvasPointerInteractionPointerType =
         event.type === 'pointerdown' && typeof event.pointerType === 'string'
           ? event.pointerType
@@ -161,8 +200,7 @@ var YvsimWebGLInputLibrary = {
 
       var point = event;
       if (event.type === 'touchstart') {
-        var touches = event.touches || event.changedTouches;
-        point = touches && touches.length > 0 ? touches[0] : null;
+        point = YvsimWebGLInput.getStartingTouch(event);
       }
       if (!point || typeof point.clientX !== 'number' ||
           typeof point.clientY !== 'number') {
@@ -214,7 +252,10 @@ var YvsimWebGLInputLibrary = {
     },
 
     isMatchingCanvasPointerRelease: function (event) {
-      if (!YvsimWebGLInput.canvasPointerInteractionActive || !event) {
+      // Until Unity acknowledges the first terminal event, ignore compatibility
+      // mouse events and subsequent cancellation attempts for the same gesture.
+      if (!YvsimWebGLInput.canvasPointerInteractionActive ||
+          YvsimWebGLInput.canvasPointerReleasePending || !event) {
         return false;
       }
 
@@ -251,8 +292,24 @@ var YvsimWebGLInputLibrary = {
           (typeof event.button === 'undefined' || event.button === 0);
       }
 
-      return source === 'touch' &&
-        (event.type === 'touchend' || event.type === 'touchcancel');
+      if (source !== 'touch' || (event.type !== 'touchend' && event.type !== 'touchcancel')) {
+        return false;
+      }
+      var touchId = YvsimWebGLInput.canvasPointerInteractionPointerId;
+      if (touchId === null) return true;
+      var changed = event.changedTouches;
+      if (changed && changed.length) {
+        for (var i = 0; i < changed.length; ++i) {
+          if (changed[i].identifier === touchId) return true;
+        }
+        return false;
+      }
+      // A minimal legacy event may supply only the remaining touches.
+      var remaining = event.touches;
+      for (var j = 0; remaining && j < remaining.length; ++j) {
+        if (remaining[j].identifier === touchId) return false;
+      }
+      return true;
     },
 
     shouldRecoverCanvasMouseRelease: function (event) {
@@ -337,7 +394,7 @@ var YvsimWebGLInputLibrary = {
           }
         }
 
-        if (!callbackHandled) {
+        if (!callbackHandled && sessionId === YvsimWebGLInput.canvasPointerInteractionSessionId) {
           YvsimWebGLInput.completeCanvasPointerInteractionFromUnity();
         }
       };
@@ -356,6 +413,19 @@ var YvsimWebGLInputLibrary = {
     // An interrupted gesture (pointercancel, touchcancel, real window blur) never
     // produces a browser click, so C# uses cancel semantics here and only drops the
     // residual Unity press/drag state.
+    terminateCancelledGesture: function (windowBlur) {
+      // A managed callback can acknowledge, blur, or start a new gesture synchronously.
+      // Publish the terminal state before crossing into Unity, never after returning.
+      var session = YvsimWebGLInput.canvasPointerInteractionSessionId;
+      YvsimWebGLInput.finishCanvasPointerInteraction(true);
+      if (YvsimWebGLInput.notifyCanvasPointerCancel() ||
+          session !== YvsimWebGLInput.canvasPointerInteractionSessionId) {
+        return;
+      }
+      if (windowBlur) YvsimWebGLInput.cancelCanvasPointerInteraction();
+      else YvsimWebGLInput.completeCanvasPointerInteractionFromUnity();
+    },
+
     notifyCanvasPointerCancel: function () {
       if (!YvsimWebGLInput.canvasPointerInteractionActive ||
           !YvsimWebGLInput.canvasPointerInteractionHadTextInput ||
@@ -457,7 +527,8 @@ var YvsimWebGLInputLibrary = {
         document.mozPointerLockElement ||
         document.webkitPointerLockElement ||
         null;
-      if (!lockedElement) {
+      if (!lockedElement || (lockedElement !== YvsimWebGLInput.getCanvas() &&
+          lockedElement !== YvsimWebGLInput.fullscreenWrapper)) {
         return;
       }
 
@@ -472,12 +543,88 @@ var YvsimWebGLInputLibrary = {
     getTextElementHost: function () {
       var fullscreenElement = YvsimWebGLInput.getFullscreenElement();
 
-      if (fullscreenElement &&
-          typeof fullscreenElement.appendChild === 'function') {
-        return fullscreenElement;
+      // Moving an editable node (even its parent) drops Chromium's native undo stack.
+      // Only reparent for a fullscreen subtree that actually contains the player.
+      var root = document.body || document.documentElement;
+      var host = YvsimWebGLInput.fullscreenWrapper || YvsimWebGLInput.textHost;
+      if (host && !document.contains(host)) {
+        var composing = YvsimWebGLInput.compositionElement;
+        if (composing && composing.parentNode === host) {
+          YvsimWebGLInput.cancelInterruptedComposition(composing);
+        }
+        root.appendChild(host);
       }
-
+      if (fullscreenElement && fullscreenElement !== document.body &&
+          fullscreenElement !== document.documentElement) {
+        for (var node = YvsimWebGLInput.getCanvas(); node; node = node.parentNode) {
+          if (node === fullscreenElement) {
+            return host && node.contains && node.contains(host) ? host : node;
+          }
+        }
+      }
+      if (host) return host;
+      if (YvsimWebGLInput.fullscreenRequestPatches.length && YvsimWebGLInput.singleLineInput) {
+        host = document.createElement('div');
+        YvsimWebGLInput.resetTextHostStyle(host);
+        root.appendChild(host);
+        YvsimWebGLInput.textHost = host;
+        return host;
+      }
       return document.body || document.documentElement;
+    },
+
+    resetTextHostStyle: function (host) {
+      var style = host.style;
+      style.cssText = '';
+      style.position = 'fixed';
+      style.left = style.top = style.width = style.height = '0';
+      style.overflow = 'visible';
+      style.pointerEvents = 'none';
+      if (host.removeAttribute) {
+        host.removeAttribute('data-yvsim-webgl-fullscreen-host');
+        host.removeAttribute('data-yvsim-webgl-fullscreen-request');
+      }
+    },
+
+    restoreCompositionValue: function (element, update) {
+      var suppressed = YvsimWebGLInput.suppressDomEvents;
+      YvsimWebGLInput.suppressDomEvents = true;
+      try {
+        element.value = update ? update.value : YvsimWebGLInput.compositionStartValue;
+        YvsimWebGLInput.setSelection(element,
+          update ? update.anchor : YvsimWebGLInput.compositionStartAnchor,
+          update ? update.focus : YvsimWebGLInput.compositionStartFocus);
+        if (update) YvsimWebGLInput.rememberEdit(element, false);
+      } finally {
+        YvsimWebGLInput.suppressDomEvents = suppressed;
+      }
+    },
+
+    cancelInterruptedComposition: function (element) {
+      if (element !== YvsimWebGLInput.compositionElement ||
+          element !== YvsimWebGLInput.activeTextElement) return;
+      // Detaching a focused input can abort its IME without compositionend.
+      // Never publish phonetic preedit text as a committed user edit.
+      var update = YvsimWebGLInput.compositionUpdate;
+      YvsimWebGLInput.compositionUpdate = null;
+      YvsimWebGLInput.compositionElement = null;
+      YvsimWebGLInput.isComposing = false;
+      YvsimWebGLInput.restoreCompositionValue(element, update);
+    },
+
+    mountTextElement: function (element, host) {
+      if (!element || element.parentNode === host || !element.yvsimManagedTextInput ||
+          YvsimWebGLInput.mountedTextHost !== host) return;
+      // Let the browser finish its IME before the DOM move. Both compositionend
+      // and blur can synchronously release owners, change host or unload Unity.
+      var session = YvsimWebGLInput.textInputSessionId;
+      if (document.activeElement === element) element.blur();
+      if (!element.yvsimManagedTextInput || element.parentNode === host ||
+          YvsimWebGLInput.mountedTextHost !== host) return;
+      if (session === YvsimWebGLInput.textInputSessionId) {
+        YvsimWebGLInput.cancelInterruptedComposition(element);
+      }
+      host.appendChild(element);
     },
 
     mountTextElementsToHost: function (host) {
@@ -485,19 +632,29 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
+      YvsimWebGLInput.mountedTextHost = host;
       var owners = YvsimWebGLInput.textInputOwners;
       var keys = Object.keys(owners);
       for (var i = 0; i < keys.length; i += 1) {
         var pair = owners[keys[i]];
-        if (pair.single.parentNode !== host) host.appendChild(pair.single);
-        if (pair.multi.parentNode !== host) host.appendChild(pair.multi);
+        if (!pair) continue;
+        YvsimWebGLInput.mountTextElement(pair.single, host);
+        YvsimWebGLInput.mountTextElement(pair.multi, host);
       }
     },
 
-    mountTextElements: function () {
-      YvsimWebGLInput.mountTextElementsToHost(
-        YvsimWebGLInput.getTextElementHost()
-      );
+    mountTextElements: function (currentOnly) {
+      var host = YvsimWebGLInput.getTextElementHost();
+      // Per-frame synchronization only needs the current pair. Move every
+      // retained history owner together when the host actually changes.
+      if (currentOnly && host && host === YvsimWebGLInput.mountedTextHost) {
+        var single = YvsimWebGLInput.singleLineInput;
+        var multi = YvsimWebGLInput.multiLineInput;
+        YvsimWebGLInput.mountTextElement(single, host);
+        YvsimWebGLInput.mountTextElement(multi, host);
+        return;
+      }
+      YvsimWebGLInput.mountTextElementsToHost(host);
     },
 
     getNextSibling: function (element) {
@@ -597,7 +754,7 @@ var YvsimWebGLInputLibrary = {
           YvsimWebGLInput.getFullscreenElement() ===
             YvsimWebGLInput.fullscreenWrapper) {
         YvsimWebGLInput.applyFullscreenCanvasStyle(
-          YvsimWebGLInput.getCanvas()
+          YvsimWebGLInput.listenerCanvas || YvsimWebGLInput.getCanvas()
         );
       }
     },
@@ -632,7 +789,7 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
-      var canvas = YvsimWebGLInput.getCanvas();
+      var canvas = YvsimWebGLInput.listenerCanvas || YvsimWebGLInput.getCanvas();
       var parent = YvsimWebGLInput.fullscreenCanvasParent;
       var nextSibling = YvsimWebGLInput.fullscreenCanvasNextSibling;
       if (!wrapper) {
@@ -640,12 +797,15 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
-      YvsimWebGLInput.mountTextElementsToHost(
-        document.body || document.documentElement
-      );
+      if (wrapper === YvsimWebGLInput.textHost) {
+        YvsimWebGLInput.resetTextHostStyle(wrapper);
+      } else {
+        YvsimWebGLInput.mountTextElementsToHost(document.body || document.documentElement);
+      }
       YvsimWebGLInput.restoreFullscreenCanvasStyle(canvas);
 
-      if (canvas && parent) {
+      // A host may have moved the canvas elsewhere while fullscreen was active.
+      if (canvas && parent && canvas.parentNode === wrapper) {
         if (nextSibling && nextSibling.parentNode === parent && parent.insertBefore) {
           parent.insertBefore(canvas, nextSibling);
         } else {
@@ -653,7 +813,7 @@ var YvsimWebGLInputLibrary = {
         }
       }
 
-      if (wrapper.parentNode) {
+      if (wrapper !== YvsimWebGLInput.textHost && wrapper.parentNode) {
         wrapper.parentNode.removeChild(wrapper);
       }
 
@@ -676,7 +836,10 @@ var YvsimWebGLInputLibrary = {
       }
 
       var parent = canvas.parentNode;
-      var wrapper = document.createElement('div');
+      var requestId = ++YvsimWebGLInput.fullscreenRequestId;
+      var wrapper = YvsimWebGLInput.textHost || document.createElement('div');
+      if (YvsimWebGLInput.singleLineInput) YvsimWebGLInput.textHost = wrapper;
+      wrapper.style.pointerEvents = 'auto';
       wrapper.setAttribute('data-yvsim-webgl-fullscreen-host', 'true');
       wrapper.setAttribute('data-yvsim-webgl-fullscreen-request', requestName);
       wrapper.style.position = 'fixed';
@@ -702,10 +865,11 @@ var YvsimWebGLInputLibrary = {
         YvsimWebGLInput.captureFullscreenCanvasStyle(canvas);
       YvsimWebGLInput.fullscreenWrapper = wrapper;
 
-      if (parent.insertBefore) {
-        parent.insertBefore(wrapper, canvas);
-      } else {
-        parent.appendChild(wrapper);
+      if (!wrapper.parentNode) {
+        // Keep the fixed-position editing host outside transformed ancestors
+        // such as Unity's default #unity-container.unity-desktop template.
+        var root = document.body || document.documentElement || parent;
+        root.appendChild(wrapper);
       }
       wrapper.appendChild(canvas);
       YvsimWebGLInput.applyFullscreenCanvasStyle(canvas);
@@ -716,13 +880,14 @@ var YvsimWebGLInputLibrary = {
       try {
         result = nativeRequest.apply(wrapper, args);
       } catch (exception) {
-        YvsimWebGLInput.cleanupFullscreenWrapper(wrapper);
+        if (requestId === YvsimWebGLInput.fullscreenRequestId) YvsimWebGLInput.cleanupFullscreenWrapper(wrapper);
         throw exception;
       }
 
       if (result && typeof result.catch === 'function') {
         result.catch(function () {
-          if (YvsimWebGLInput.getFullscreenElement() !== wrapper) {
+          if (requestId === YvsimWebGLInput.fullscreenRequestId &&
+              YvsimWebGLInput.getFullscreenElement() !== wrapper) {
             YvsimWebGLInput.cleanupFullscreenWrapper(wrapper);
           }
         });
@@ -784,7 +949,7 @@ var YvsimWebGLInputLibrary = {
     },
 
     restoreCanvasFullscreenRedirect: function () {
-      var canvas = YvsimWebGLInput.getCanvas();
+      var canvas = YvsimWebGLInput.listenerCanvas || YvsimWebGLInput.getCanvas();
       for (var i = 0; canvas && i < YvsimWebGLInput.fullscreenRequestPatches.length; i += 1) {
         var patch = YvsimWebGLInput.fullscreenRequestPatches[i];
         if (canvas[patch.name] !== patch.wrappedRequest) {
@@ -809,6 +974,7 @@ var YvsimWebGLInputLibrary = {
 
     applyBaseStyle: function (element) {
       element.setAttribute('autocomplete', 'off');
+      element.setAttribute('autocorrect', 'off');
       element.setAttribute('autocapitalize', 'off');
       element.setAttribute('spellcheck', 'false');
       element.setAttribute('data-yvsim-webgl-input', 'true');
@@ -852,10 +1018,12 @@ var YvsimWebGLInputLibrary = {
       var start = Math.max(0, Math.min(Math.min(anchor, focus), value.length));
       var end = Math.max(start, Math.min(Math.max(anchor, focus), value.length));
       var text = YvsimWebGLInput.normalizeReplacementText(element, replacement);
+      if (element.yvsimSourceText) element.yvsimSourceSelection = { anchor: start, focus: end };
       element.value = value.substring(0, start) + text + value.substring(end);
       var position = start + text.length;
       YvsimWebGLInput.setSelection(element, position, position);
       YvsimWebGLInput.inputMutationSerial += 1;
+      return start !== end && element.value === value;
     },
 
     previousCodePointStart: function (value, position) {
@@ -925,6 +1093,90 @@ var YvsimWebGLInputLibrary = {
         (event.metaKey ? 8 : 0);
     },
 
+    // Unity processes Enter and some pastes itself. Assigning the result to
+    // .value and moving an editing host can both break the browser's undo chain.
+    // Keep accepted values per proxy, with DOM offsets and original line breaks.
+    rememberEdit: function (element, userEdit) {
+      if (!element || !element.yvsimManagedTextInput || element.yvsimIsPassword ||
+          element === YvsimWebGLInput.compositionElement) return;
+      var history = element.yvsimHistory;
+      var value = element.yvsimSourceText || element.value;
+      var selection = YvsimWebGLInput.getSelection(element);
+      if (history && history.current.value === value) {
+        history.current.anchor = selection.anchor;
+        history.current.focus = selection.focus;
+        return;
+      }
+      if (!history || !userEdit) {
+        // A script replaced the value (e.g. Clear). Never resurrect stale data.
+        history = element.yvsimHistory = { undo: [], redo: [], size: 0 };
+      } else {
+        history.redo.length = 0;
+        history.undo.push(history.current);
+        history.size += history.current.value.length;
+        // Keep the initial state reachable even after coalescing older edits.
+        while (history.undo.length > 256 || (history.size > 1048576 && history.undo.length > 1)) {
+          history.size -= history.undo.splice(1, 1)[0].value.length;
+        }
+      }
+      history.current = { value: value, anchor: selection.anchor, focus: selection.focus };
+    },
+
+    historyCommand: function (event) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return 0;
+      var key = (event.key || '').toLowerCase();
+      if (key === 'z' || event.code === 'KeyZ') return event.shiftKey ? 1 : -1;
+      return key === 'y' || event.code === 'KeyY' ? 1 : 0;
+    },
+
+    restoreEdit: function (element, target) {
+      var suppressed = YvsimWebGLInput.suppressDomEvents;
+      try {
+        YvsimWebGLInput.suppressDomEvents = true;
+        element.value = YvsimWebGLInput.normalizeReplacementText(element, target.value);
+        element.yvsimSourceText = target.value.indexOf('\r') < 0 ? null : target.value;
+        element.yvsimSourceSelection = null;
+        YvsimWebGLInput.setSelection(element, target.anchor, target.focus);
+      } finally {
+        YvsimWebGLInput.suppressDomEvents = suppressed;
+      }
+    },
+
+    applyHistory: function (element, event, command) {
+      if (!command || !element || element !== YvsimWebGLInput.activeTextElement ||
+          element.yvsimIsPassword || YvsimWebGLInput.isCompositionEvent(event)) return false;
+      // Even an empty stack must consume the shortcut: native document undo
+      // could otherwise change an unfocused field or repeat a replayed edit.
+      YvsimWebGLInput.stopHandledEvent(event);
+      if (!YvsimWebGLInput.flushPendingKey(element, YvsimWebGLInput.textInputSessionId)) return true;
+      var history = element.yvsimHistory;
+      if (!history || element.yvsimEditing) return true;
+      var from = command < 0 ? history.undo : history.redo;
+      var to = command < 0 ? history.redo : history.undo;
+      if (!from.length) return true;
+      var target = from[from.length - 1];
+      var current = history.current;
+      YvsimWebGLInput.restoreEdit(element, target);
+      YvsimWebGLInput.inputMutationSerial += 1;
+      // Use the normal owner/validation path. Only advance the cursor when
+      // Unity accepted this exact state, including a possible synchronous resync.
+      var sent = false;
+      try {
+        sent = YvsimWebGLInput.sendTextInputState(element, false, false, true);
+      } finally {
+        if (!sent && element.yvsimHistory === history) YvsimWebGLInput.restoreEdit(element, current);
+      }
+      if (element.yvsimHistory !== history) return true;
+      if ((element.yvsimSourceText || element.value) === target.value) {
+        from.pop();
+        to.push(current);
+        history.size += command < 0 ? -target.value.length : current.value.length;
+        history.current = target;
+      }
+      YvsimWebGLInput.rememberEdit(element, false);
+      return true;
+    },
+
     tryProcessEnterKey: function (element, event, forceEnter) {
       if (element !== YvsimWebGLInput.activeTextElement ||
           !YvsimWebGLInput.enterKeyCallback ||
@@ -933,18 +1185,20 @@ var YvsimWebGLInputLibrary = {
         return false;
       }
 
+      var session = YvsimWebGLInput.textInputSessionId;
       YvsimWebGLInput.sendTextInputState(element);
-      if (element !== YvsimWebGLInput.activeTextElement) {
-        return false;
+      if (element !== YvsimWebGLInput.activeTextElement ||
+          session !== YvsimWebGLInput.textInputSessionId) {
+        YvsimWebGLInput.stopHandledEvent(event);
+        return true;
       }
 
       var keypadEnter = !!(event &&
         (event.key === 'NumpadEnter' || event.code === 'NumpadEnter'));
-      var handled = dynCall('iii', YvsimWebGLInput.enterKeyCallback, [
-        keypadEnter ? 1 : 0,
-        YvsimWebGLInput.getModifierFlags(event)
+      var handled = YvsimWebGLInput.callEdit(element, 'iii', YvsimWebGLInput.enterKeyCallback, [
+        keypadEnter ? 1 : 0, YvsimWebGLInput.getModifierFlags(event)
       ]);
-      if (!handled) {
+      if (!handled && session === YvsimWebGLInput.textInputSessionId) {
         return false;
       }
 
@@ -958,7 +1212,7 @@ var YvsimWebGLInputLibrary = {
         return false;
       }
 
-      var selection = YvsimWebGLInput.getSelection(element);
+      var selection = YvsimWebGLInput.getEditingSelection(element);
       var value = element.value || '';
       var replacement = null;
       var anchor = selection.anchor;
@@ -969,11 +1223,19 @@ var YvsimWebGLInputLibrary = {
           if (typeof event.data !== 'string') {
             return false;
           }
+          if (!YvsimWebGLInput.normalizeReplacementText(element, event.data)) {
+            YvsimWebGLInput.stopHandledEvent(event);
+            return true;
+          }
           replacement = event.data;
           break;
         case 'insertLineBreak':
         case 'insertParagraph':
-          replacement = YvsimWebGLInput.activeLineMode === 2 ? '\n' : '';
+          if (YvsimWebGLInput.activeLineMode !== 2) {
+            YvsimWebGLInput.stopHandledEvent(event);
+            return true;
+          }
+          replacement = '\n';
           break;
         case 'deleteContentBackward':
           replacement = '';
@@ -991,14 +1253,33 @@ var YvsimWebGLInputLibrary = {
           return false;
       }
 
-      YvsimWebGLInput.replaceTextRange(element, anchor, focus, replacement);
+      var same = YvsimWebGLInput.replaceTextRange(element, anchor, focus, replacement);
       YvsimWebGLInput.stopHandledEvent(event);
-      YvsimWebGLInput.sendTextInputState(element);
+      YvsimWebGLInput.sendTextInputState(element, false, same);
       return true;
     },
 
+    flushPendingKey: function (element, expectedSessionId) {
+      while (element && element.yvsimPendingKey) {
+        element.yvsimPendingKey();
+        if (expectedSessionId !== YvsimWebGLInput.textInputSessionId ||
+            element !== YvsimWebGLInput.activeTextElement ||
+            YvsimWebGLInput.isComposing) {
+          return false;
+        }
+      }
+      return element === YvsimWebGLInput.activeTextElement &&
+        expectedSessionId === YvsimWebGLInput.textInputSessionId &&
+        !YvsimWebGLInput.isComposing;
+    },
+
     handleCanvasPaste: function (element, event) {
-      if (!YvsimWebGLInput.isCanvasFullscreenTextElement(element)) {
+      if (element !== YvsimWebGLInput.activeTextElement) {
+        return;
+      }
+
+      var session = YvsimWebGLInput.textInputSessionId;
+      if (!YvsimWebGLInput.flushPendingKey(element, session)) {
         return;
       }
 
@@ -1008,28 +1289,55 @@ var YvsimWebGLInputLibrary = {
       }
 
       var value = clipboardData.getData('text/plain');
-      if (typeof value !== 'string') {
+      // An image-only clipboard returns an empty string. Pasting it must not
+      // replace the selection, including when a single-line proxy strips newlines.
+      if (typeof value !== 'string' ||
+          !YvsimWebGLInput.normalizeReplacementText(element, value)) {
+        YvsimWebGLInput.stopHandledEvent(event);
+        return;
+      }
+      if (!YvsimWebGLInput.isCanvasFullscreenTextElement(element)) {
         return;
       }
 
-      var selection = YvsimWebGLInput.getSelection(element);
-      YvsimWebGLInput.replaceTextRange(
+      var selection = YvsimWebGLInput.getEditingSelection(element);
+      var same = YvsimWebGLInput.replaceTextRange(
         element,
         selection.anchor,
         selection.focus,
         value
       );
       YvsimWebGLInput.stopHandledEvent(event);
-      YvsimWebGLInput.sendTextInputState(element);
+      YvsimWebGLInput.sendTextInputState(element, false, same);
     },
 
     handleCanvasCopyOrCut: function (element, event, cut) {
+      if (element !== YvsimWebGLInput.activeTextElement) {
+        if (element && element.yvsimIsPassword) {
+          YvsimWebGLInput.stopHandledEvent(event);
+        }
+        return;
+      }
+
+      var session = YvsimWebGLInput.textInputSessionId;
+      if (!YvsimWebGLInput.flushPendingKey(element, session)) {
+        if (element && element.yvsimIsPassword) {
+          YvsimWebGLInput.stopHandledEvent(event);
+        }
+        return;
+      }
+
+      if (element.yvsimIsPassword) {
+        YvsimWebGLInput.stopHandledEvent(event);
+        return;
+      }
+
       if (!YvsimWebGLInput.isCanvasFullscreenTextElement(element) ||
           !event.clipboardData) {
         return;
       }
 
-      var selection = YvsimWebGLInput.getSelection(element);
+      var selection = YvsimWebGLInput.getEditingSelection(element);
       var start = Math.min(selection.anchor, selection.focus);
       var end = Math.max(selection.anchor, selection.focus);
       if (start === end) {
@@ -1054,18 +1362,39 @@ var YvsimWebGLInputLibrary = {
 
       YvsimWebGLInput.applyBaseStyle(element);
 
+      // A page framework can move, then refocus, the same node before Unity's
+      // next frame. Window deactivation alone keeps the DOM focus and its IME.
+      var lostCompositionFocus = false;
+      element.addEventListener('blur', function () {
+        lostCompositionFocus = document.activeElement !== element &&
+          YvsimWebGLInput.compositionElement === element;
+      }, false);
+      element.addEventListener('focus', function () {
+        if (lostCompositionFocus) YvsimWebGLInput.cancelInterruptedComposition(element);
+        lostCompositionFocus = false;
+      }, false);
+
       element.addEventListener('compositionstart', function () {
         if (element !== YvsimWebGLInput.activeTextElement) {
           return;
         }
 
+        // Invalidate any queued fallback for the key that started the IME,
+        // even if composition is cancelled before the timeout runs.
+        lostCompositionFocus = false;
+        YvsimWebGLInput.inputMutationSerial += 1;
         YvsimWebGLInput.isComposing = true;
         YvsimWebGLInput.compositionElement = element;
         YvsimWebGLInput.compositionSessionId = YvsimWebGLInput.textInputSessionId;
-        var selection = YvsimWebGLInput.getSelection(element);
+        var selection = YvsimWebGLInput.getEditingSelection(element);
+        YvsimWebGLInput.compositionUpdate = null;
         YvsimWebGLInput.compositionStartValue = element.value || '';
         YvsimWebGLInput.compositionStartAnchor = selection.anchor;
         YvsimWebGLInput.compositionStartFocus = selection.focus;
+        if (element.yvsimHistory) {
+          element.yvsimHistory.current.anchor = selection.anchor;
+          element.yvsimHistory.current.focus = selection.focus;
+        }
       }, false);
 
       element.addEventListener('compositionend', function (event) {
@@ -1077,6 +1406,14 @@ var YvsimWebGLInputLibrary = {
 
         YvsimWebGLInput.isComposing = false;
         YvsimWebGLInput.compositionElement = null;
+        var update = YvsimWebGLInput.compositionUpdate;
+        if (update) {
+          // Unity changed the value while the browser owned a preedit. Restore its
+          // latest edit now, without publishing the obsolete composition result.
+          YvsimWebGLInput.compositionUpdate = null;
+          YvsimWebGLInput.restoreCompositionValue(element, update);
+          return;
+        }
         if (YvsimWebGLInput.isCanvasFullscreenTextElement(element) &&
             element.value === YvsimWebGLInput.compositionStartValue &&
             event && typeof event.data === 'string' && event.data.length > 0) {
@@ -1087,17 +1424,42 @@ var YvsimWebGLInputLibrary = {
             event.data
           );
         }
-        YvsimWebGLInput.sendTextInputState(element);
+        var same = event && event.data && element.value === YvsimWebGLInput.compositionStartValue &&
+          YvsimWebGLInput.compositionStartAnchor !== YvsimWebGLInput.compositionStartFocus;
+        YvsimWebGLInput.sendTextInputState(element, false, same);
       }, false);
 
       element.addEventListener('input', function (event) {
-        YvsimWebGLInput.inputMutationSerial += 1;
+        // A parked owner's history event is valid, but cannot consume the current key.
+        if (element === YvsimWebGLInput.activeTextElement) {
+          YvsimWebGLInput.inputMutationSerial += 1;
+        }
+        if (event && event.isComposing) {
+          return;
+        }
         // Native undo is document-wide and can edit a currently unfocused control.
         var history = event && (event.inputType === 'historyUndo' || event.inputType === 'historyRedo');
-        YvsimWebGLInput.sendTextInputState(element, history);
+        // Some native edits dispatch input without beforeinput. The managed side
+        // compares the previous value and selection to detect an equal replacement.
+        var inserted = event && event.inputType && event.inputType.indexOf('insert') === 0;
+        YvsimWebGLInput.sendTextInputState(element, history, inserted);
+        if (history && element !== YvsimWebGLInput.activeTextElement &&
+            document.activeElement === element) {
+          // Native history can focus the old owner. Keep subsequent typing in Unity's selection.
+          if (YvsimWebGLInput.activeTextElement) YvsimWebGLInput.focusActiveTextElement(element);
+          else element.blur();
+        }
       }, false);
 
       element.addEventListener('beforeinput', function (event) {
+        if (element !== YvsimWebGLInput.activeTextElement) return;
+        if (YvsimWebGLInput.isCompositionEvent(event)) {
+          return;
+        }
+        var command = event.inputType === 'historyUndo' ? -1 : event.inputType === 'historyRedo' ? 1 : 0;
+        if (event.cancelable && YvsimWebGLInput.applyHistory(element, event, command)) return;
+        if (!command && !element.yvsimEditing) YvsimWebGLInput.rememberEdit(element, false);
+        if (element.yvsimSourceText) element.yvsimSourceSelection = YvsimWebGLInput.getSelection(element);
         var lineBreak = event &&
           (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph');
         if (lineBreak && YvsimWebGLInput.lineBreakHandledOnKeyDown) {
@@ -1133,6 +1495,7 @@ var YvsimWebGLInputLibrary = {
       }, false);
 
       element.addEventListener('keyup', function (event) {
+        if (element !== YvsimWebGLInput.activeTextElement) return;
         if (YvsimWebGLInput.isEnterEvent(event)) {
           YvsimWebGLInput.lineBreakHandledOnKeyDown = false;
         }
@@ -1144,18 +1507,44 @@ var YvsimWebGLInputLibrary = {
           return;
         }
 
-        if (YvsimWebGLInput.isModifierKey(key)) {
+        if (YvsimWebGLInput.isModifierKey(key) || YvsimWebGLInput.isCompositionEvent(event)) {
           event.stopPropagation();
           return;
         }
 
+        var code = event && typeof event.code === 'string' ? event.code : '';
+        var pending = element.yvsimPendingKey;
+        if (pending &&
+            ((code && code !== 'Unidentified' && pending.code === code) ||
+             pending.key === key ||
+             (key.length === 1 && pending.key.length === 1 &&
+              pending.key.toLowerCase() === key.toLowerCase()))) {
+          pending();
+          return;
+        }
         YvsimWebGLInput.sendTextInputState(element);
       }, false);
 
       element.addEventListener('keydown', function (event) {
+        if (element !== YvsimWebGLInput.activeTextElement) return;
+        // On the first and last IME key, compositionstart/end can be out of
+        // phase with the keyboard event. Leave navigation and text to the IME.
+        if (YvsimWebGLInput.isCompositionEvent(event)) {
+          event.stopPropagation();
+          return;
+        }
         var inputSessionId = YvsimWebGLInput.textInputSessionId;
+        if (YvsimWebGLInput.applyHistory(element, event, YvsimWebGLInput.historyCommand(event))) return;
+        // In direct Canvas fullscreen the next key may arrive before the zero-delay
+        // fallback. Finish the previous key first unless a native edit consumed it.
+        // A text callback may dispatch another printable key while we flush.
+        // Drain it before installing this key, so its pending edit is never overwritten.
+        if (!YvsimWebGLInput.flushPendingKey(element, inputSessionId)) {
+          return;
+        }
         if (YvsimWebGLInput.tryProcessEnterKey(element, event, false)) {
-          if (element === YvsimWebGLInput.activeTextElement) {
+          if (inputSessionId === YvsimWebGLInput.textInputSessionId &&
+              element === YvsimWebGLInput.activeTextElement) {
             YvsimWebGLInput.lineBreakHandledOnKeyDown = true;
             window.setTimeout(function () {
               if (inputSessionId === YvsimWebGLInput.textInputSessionId) {
@@ -1167,8 +1556,7 @@ var YvsimWebGLInputLibrary = {
         }
 
         var direction = YvsimWebGLInput.getNavigationDirection(event.key);
-        if (!YvsimWebGLInput.isComposing &&
-            direction >= 0 &&
+        if (direction >= 0 &&
             YvsimWebGLInput.navigationCallback) {
           var handled = dynCall('iiii', YvsimWebGLInput.navigationCallback, [
             direction,
@@ -1176,7 +1564,9 @@ var YvsimWebGLInputLibrary = {
             event.ctrlKey || event.metaKey ? 1 : 0
           ]);
           if (handled) {
-            YvsimWebGLInput.suppressedNavigationKeys[event.key] = true;
+            if (inputSessionId === YvsimWebGLInput.textInputSessionId) {
+              YvsimWebGLInput.suppressedNavigationKeys[event.key] = true;
+            }
             event.preventDefault();
             event.stopImmediatePropagation();
             return;
@@ -1191,32 +1581,43 @@ var YvsimWebGLInputLibrary = {
 
         var serial = YvsimWebGLInput.inputMutationSerial;
         var valueBeforeKey = element.value;
-        var selectionBeforeKey = YvsimWebGLInput.getSelection(element);
+        var selectionBeforeKey = YvsimWebGLInput.getEditingSelection(element);
         var manualPrintableFallback =
           YvsimWebGLInput.isCanvasFullscreenTextElement(element) &&
           key.length === 1 &&
           !event.ctrlKey && !event.metaKey && !event.altKey;
         event.stopPropagation();
-        window.setTimeout(function () {
+        var finishKey = function () {
+          if (manualPrintableFallback) {
+            if (element.yvsimPendingKey !== finishKey) return;
+            element.yvsimPendingKey = null;
+          }
           if (inputSessionId === YvsimWebGLInput.textInputSessionId &&
               element === YvsimWebGLInput.activeTextElement &&
               !YvsimWebGLInput.isComposing) {
-            var currentSelection = YvsimWebGLInput.getSelection(element);
+            var currentSelection = YvsimWebGLInput.getEditingSelection(element);
+            var same = false;
             if (manualPrintableFallback &&
                 serial === YvsimWebGLInput.inputMutationSerial &&
                 element.value === valueBeforeKey &&
                 currentSelection.anchor === selectionBeforeKey.anchor &&
                 currentSelection.focus === selectionBeforeKey.focus) {
-              YvsimWebGLInput.replaceTextRange(
+              same = YvsimWebGLInput.replaceTextRange(
                 element,
                 selectionBeforeKey.anchor,
                 selectionBeforeKey.focus,
                 key
               );
             }
-            YvsimWebGLInput.sendTextInputState(element);
+            YvsimWebGLInput.sendTextInputState(element, false, same);
           }
-        }, 0);
+        };
+        if (manualPrintableFallback) {
+          finishKey.key = key;
+          finishKey.code = typeof event.code === 'string' ? event.code : '';
+          element.yvsimPendingKey = finishKey;
+        }
+        window.setTimeout(finishKey, 0);
       }, false);
 
       return element;
@@ -1234,6 +1635,10 @@ var YvsimWebGLInputLibrary = {
           return 2;
         case 'ArrowDown':
           return 3;
+        case 'Home':
+          return 4;
+        case 'End':
+          return 5;
         default:
           return -1;
       }
@@ -1248,6 +1653,9 @@ var YvsimWebGLInputLibrary = {
       var key = '$' + YvsimWebGLInput.textInputOwnerId;
       var pair = YvsimWebGLInput.textInputOwners[key];
       if (!pair) {
+        if (YvsimWebGLInput.fullscreenWrapper && !YvsimWebGLInput.textHost) {
+          YvsimWebGLInput.textHost = YvsimWebGLInput.fullscreenWrapper;
+        }
         pair = {
           single: YvsimWebGLInput.createTextElement(false),
           multi: YvsimWebGLInput.createTextElement(true)
@@ -1256,13 +1664,29 @@ var YvsimWebGLInputLibrary = {
       }
       YvsimWebGLInput.singleLineInput = pair.single;
       YvsimWebGLInput.multiLineInput = pair.multi;
-
-      YvsimWebGLInput.mountTextElements();
+      YvsimWebGLInput.mountTextElements(true);
     },
 
     getSelection: function (element) {
       var start = typeof element.selectionStart === 'number' ? element.selectionStart : 0;
       var end = typeof element.selectionEnd === 'number' ? element.selectionEnd : start;
+      return element.selectionDirection === 'backward' ?
+        { anchor: end, focus: start } : { anchor: start, focus: end };
+    },
+
+    getEditingSelection: function (element) {
+      var start = typeof element.selectionStart === 'number' ? element.selectionStart : 0;
+      var end = typeof element.selectionEnd === 'number' ? element.selectionEnd : start;
+      // Align a split caret to the preceding Unicode scalar boundary. Expand a
+      // nonempty selection outwards so copying/deleting cannot split a pair.
+      var value = element.value || '';
+      if (start > 0 && start < value.length &&
+          YvsimWebGLInput.previousCodePointStart(value, start + 1) < start) {
+        if (start === end) end -= 1;
+        start -= 1;
+      }
+      if (end > 0 && end < value.length &&
+          YvsimWebGLInput.previousCodePointStart(value, end + 1) < end) end += 1;
       if (element.selectionDirection === 'backward') {
         return { anchor: end, focus: start };
       }
@@ -1288,9 +1712,85 @@ var YvsimWebGLInputLibrary = {
       }
     },
 
-    sendTextInputState: function (element, nativeHistory) {
+    // Textarea exposes LF, whereas Unity offsets refer to the original UTF-16 string.
+    // Map only ranges with CRLF. A lone CR consumes one position on both sides.
+    sourceTextOffset: function (source, offset) {
+      for (var i = source.indexOf('\r\n'); i >= 0 && i < offset; i = source.indexOf('\r\n', i + 2)) {
+        offset += 1;
+      }
+      return offset;
+    },
+
+    restoreTextLineBreaks: function (element, value, selection, history, inserted) {
+      var source = element.yvsimSourceText;
+      var previous = YvsimWebGLInput.normalizeReplacementText(element, source);
+      var offset = YvsimWebGLInput.sourceTextOffset;
+      var edit = !history && element.yvsimSourceSelection;
+      var start = edit ? Math.min(edit.anchor, edit.focus) : 0;
+      var oldEnd = edit ? Math.max(edit.anchor, edit.focus) : 0;
+      var newEnd = oldEnd + value.length - previous.length;
+      // The selected range, when available, disambiguates repeated text and
+      // replacing a CRLF with newly typed LF. Verify both unchanged sides.
+      var exact = edit && selection.anchor === newEnd && selection.focus === newEnd &&
+        start <= newEnd && oldEnd <= previous.length &&
+        previous.slice(0, start) === value.slice(0, start) && previous.slice(oldEnd) === value.slice(newEnd);
+      if (value !== previous || (exact && inserted && oldEnd > start)) {
+        if (!exact) {
+          // History, unselected deletions and edits without beforeinput may
+          // leave no usable range. Match from the end up to the new caret first.
+          start = 0;
+          oldEnd = previous.length;
+          newEnd = value.length;
+          var caret = Math.max(selection.anchor, selection.focus);
+          while (oldEnd > 0 && newEnd > caret && previous[oldEnd - 1] === value[newEnd - 1]) {
+            oldEnd--;
+            newEnd--;
+          }
+          while (start < oldEnd && start < newEnd && previous[start] === value[start]) start++;
+          while (oldEnd > start && newEnd > start && previous[oldEnd - 1] === value[newEnd - 1]) {
+            oldEnd--;
+            newEnd--;
+          }
+        }
+        var left = source.slice(0, offset(source, start));
+        var right = value.slice(start, newEnd) + source.slice(offset(source, oldEnd));
+        // Removing the character in CR + X + LF must leave two visible lines.
+        if (left.slice(-1) === '\r' && right[0] === '\n') {
+          // Changing just the last CR would merge its predecessor with the new LF.
+          var run = left.length;
+          while (run > 0 && left[run - 1] === '\r') run--;
+          left = left.slice(0, run) + left.slice(run).replace(/\r/g, '\n');
+        }
+        source = left + right;
+        element.yvsimSourceText = source.indexOf('\r') < 0 ? null : source;
+      }
+      element.yvsimSourceSelection = { anchor: selection.anchor, focus: selection.focus };
+      selection.anchor = offset(source, selection.anchor);
+      selection.focus = offset(source, selection.focus);
+      return source;
+    },
+
+    // The callback can synchronously normalize, reject or replace the edit.
+    // Record the final synchronized value once, never an intermediate preedit.
+    callEdit: function (element, signature, callback, args, replay) {
+      if (!element) return dynCall(signature, callback, args);
+      var outer = element.yvsimEditing;
+      element.yvsimEditing = true;
+      try {
+        return dynCall(signature, callback, args);
+      } finally {
+        element.yvsimEditing = outer;
+        if (!outer && !replay) YvsimWebGLInput.rememberEdit(element, true);
+      }
+    },
+
+    sendTextInputState: function (element, nativeHistory, checkReplacement, replay) {
+      // Selection events can also expose the IME preedit text. Only publish
+      // this element's committed value once compositionend validates its session.
       if (YvsimWebGLInput.suppressDomEvents ||
+          (YvsimWebGLInput.isComposing && element === YvsimWebGLInput.compositionElement) ||
           !YvsimWebGLInput.isManagedTextElement(element) ||
+          (nativeHistory && !element.yvsimCurrentLineMode) ||
           (element !== YvsimWebGLInput.activeTextElement && !nativeHistory) ||
           !YvsimWebGLInput.textInputCallback) {
         return;
@@ -1300,27 +1800,40 @@ var YvsimWebGLInputLibrary = {
         YvsimWebGLInput.textEncoder = new TextEncoder();
       }
 
-      var bytes = YvsimWebGLInput.textEncoder.encode(element.value);
+      var selection = YvsimWebGLInput.getSelection(element);
+      var value = element.value;
+      var previousSourceText = element.yvsimSourceText;
+      var previousSourceSelection = element.yvsimSourceSelection;
+      if (element.yvsimSourceText) {
+        value = YvsimWebGLInput.restoreTextLineBreaks(element, value, selection, nativeHistory, checkReplacement);
+      }
+      var bytes = YvsimWebGLInput.textEncoder.encode(value);
       var pointer = _malloc(Math.max(bytes.length, 1));
       if (!pointer) {
+        element.yvsimSourceText = previousSourceText;
+        element.yvsimSourceSelection = previousSourceSelection;
         console.error('YvsimWebGLInput failed to allocate UTF-8 memory.');
         return;
       }
 
-      var selection = YvsimWebGLInput.getSelection(element);
       try {
         if (bytes.length > 0) {
           HEAPU8.set(bytes, pointer);
         }
 
-        dynCall('viiiiii', YvsimWebGLInput.textInputCallback, [
+        YvsimWebGLInput.callEdit(element, 'viiiiii', YvsimWebGLInput.textInputCallback, [
           pointer,
           bytes.length,
           selection.anchor,
           selection.focus,
-          YvsimWebGLInput.canvasPointerInteractionActive ? 0 : 1,
+          YvsimWebGLInput.canvasPointerInteractionActive ? 0 : (checkReplacement ? 3 : 1),
           element.yvsimTextInputOwnerId
-        ]);
+        ], replay);
+        return true;
+      } catch (exception) {
+        element.yvsimSourceText = previousSourceText;
+        element.yvsimSourceSelection = previousSourceSelection;
+        throw exception;
       } finally {
         _free(pointer);
       }
@@ -1355,6 +1868,20 @@ var YvsimWebGLInputLibrary = {
       element.style.height = height + 'px';
     },
 
+    parkTextElement: function (element) {
+      // Chromium consumes undo without editing an input with display:none.
+      // Keep its editing host laid out, outside the viewport and tab order.
+      element.yvsimPendingKey = null;
+      element.setAttribute('aria-hidden', 'true');
+      element.style.left = '-10000px';
+      element.style.top = '0px';
+      element.style.width = '1px';
+      element.style.height = '1px';
+      element.style.opacity = '0';
+      // blur can synchronously reopen this field, change owner, or unload the player.
+      element.blur();
+    },
+
     beginOrUpdateTextInput: function (
       utf8Bytes,
       byteLength,
@@ -1369,7 +1896,10 @@ var YvsimWebGLInputLibrary = {
       unityScreenHeight,
       begin
     ) {
+      if (YvsimWebGLInput.unregistering) return;
+      var initialSession = YvsimWebGLInput.textInputSessionId;
       YvsimWebGLInput.ensureTextElements();
+      if (initialSession !== YvsimWebGLInput.textInputSessionId) return;
       var element = lineMode === 0 ?
         YvsimWebGLInput.singleLineInput :
         YvsimWebGLInput.multiLineInput;
@@ -1377,7 +1907,6 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
-      YvsimWebGLInput.mountTextElements();
       YvsimWebGLInput.maintainFullscreenCanvasStyle();
       YvsimWebGLInput.exitPointerLockForTextInput();
       YvsimWebGLInput.updateElementGeometry(
@@ -1392,19 +1921,34 @@ var YvsimWebGLInputLibrary = {
 
       if (begin || YvsimWebGLInput.activeTextElement !== element) {
         var previousElement = YvsimWebGLInput.activeTextElement;
-        YvsimWebGLInput.textInputSessionId += 1;
+        var session = ++YvsimWebGLInput.textInputSessionId;
         YvsimWebGLInput.lineBreakHandledOnKeyDown = false;
         YvsimWebGLInput.activeTextElement = null;
         YvsimWebGLInput.isComposing = false;
         YvsimWebGLInput.compositionElement = null;
-        if (previousElement) {
-          previousElement.style.display = 'none';
-          previousElement.blur();
+        YvsimWebGLInput.compositionUpdate = null;
+        if (previousElement && previousElement !== element) {
+          YvsimWebGLInput.parkTextElement(previousElement);
+          if (session !== YvsimWebGLInput.textInputSessionId ||
+              !YvsimWebGLInput.isManagedTextElement(element) ||
+              element.yvsimTextInputOwnerId !== YvsimWebGLInput.textInputOwnerId) return;
         }
 
         YvsimWebGLInput.activeTextElement = element;
+        element.yvsimPendingKey = null;
+        YvsimWebGLInput.suppressedNavigationKeys = {};
+        // An old input/textarea for the same owner must not overwrite its new mode.
+        YvsimWebGLInput.singleLineInput.yvsimCurrentLineMode = element === YvsimWebGLInput.singleLineInput;
+        YvsimWebGLInput.multiLineInput.yvsimCurrentLineMode = element === YvsimWebGLInput.multiLineInput;
+        element.style.opacity = '0.02';
         element.style.display = 'block';
       }
+
+      element.yvsimIsPassword = !!YvsimWebGLInput.textInputIsPassword;
+      if (element.yvsimIsPassword) {
+        YvsimWebGLInput.singleLineInput.yvsimHistory = YvsimWebGLInput.multiLineInput.yvsimHistory = null;
+      }
+      element.setAttribute('aria-hidden', element.yvsimIsPassword ? 'true' : 'false');
 
       // A pointer session can begin on an unfocused Unity input field and
       // activate browser text input before pointerup. Keep this flag monotonic
@@ -1415,8 +1959,23 @@ var YvsimWebGLInputLibrary = {
 
       YvsimWebGLInput.activeLineMode = lineMode;
 
-      if (!YvsimWebGLInput.isComposing) {
-        var value = YvsimWebGLInput.readUtf8(utf8Bytes, byteLength);
+      var value = YvsimWebGLInput.readUtf8(utf8Bytes, byteLength);
+      element.yvsimSourceText = lineMode !== 0 && value.indexOf('\r') >= 0 ? value : null;
+      if (element.yvsimSourceText || (lineMode === 0 && /[\r\n]/.test(value))) {
+        var normalize = YvsimWebGLInput.normalizeReplacementText;
+        selectionAnchor = normalize(element, value.slice(0, Math.max(selectionAnchor, 0))).length;
+        selectionFocus = normalize(element, value.slice(0, Math.max(selectionFocus, 0))).length;
+        value = normalize(element, value);
+      }
+      element.yvsimSourceSelection = element.yvsimSourceText ?
+        { anchor: selectionAnchor, focus: selectionFocus } : null;
+      if (YvsimWebGLInput.isComposing) {
+        if (value !== YvsimWebGLInput.compositionStartValue || YvsimWebGLInput.compositionUpdate) {
+          YvsimWebGLInput.compositionUpdate = {
+            value: value, anchor: selectionAnchor, focus: selectionFocus
+          };
+        }
+      } else {
         YvsimWebGLInput.suppressDomEvents = true;
         try {
           if (element.value !== value) {
@@ -1432,8 +1991,54 @@ var YvsimWebGLInputLibrary = {
         }
       }
 
+      if (!element.yvsimEditing) YvsimWebGLInput.rememberEdit(element, false);
       YvsimWebGLInput.exitPointerLockForTextInput();
       YvsimWebGLInput.focusActiveTextElement();
+    },
+
+    syncParkedTextInput: function (
+      ownerId,
+      utf8Bytes,
+      byteLength,
+      selectionAnchor,
+      selectionFocus,
+      lineMode,
+      isPassword
+    ) {
+      if (YvsimWebGLInput.unregistering) return;
+      var pair = YvsimWebGLInput.textInputOwners['$' + ownerId];
+      if (!pair) return;
+      var element = lineMode === 0 ? pair.single : pair.multi;
+      if (!element || element === YvsimWebGLInput.activeTextElement) return;
+
+      pair.single.yvsimCurrentLineMode = element === pair.single;
+      pair.multi.yvsimCurrentLineMode = element === pair.multi;
+      element.yvsimIsPassword = !!isPassword;
+      if (element.yvsimIsPassword) pair.single.yvsimHistory = pair.multi.yvsimHistory = null;
+      var value = YvsimWebGLInput.readUtf8(utf8Bytes, byteLength);
+      element.yvsimSourceText = lineMode !== 0 && value.indexOf('\r') >= 0 ? value : null;
+      if (element.yvsimSourceText || (lineMode === 0 && /[\r\n]/.test(value))) {
+        var normalize = YvsimWebGLInput.normalizeReplacementText;
+        selectionAnchor = normalize(element, value.slice(0, Math.max(selectionAnchor, 0))).length;
+        selectionFocus = normalize(element, value.slice(0, Math.max(selectionFocus, 0))).length;
+        value = normalize(element, value);
+      }
+      element.yvsimSourceSelection = element.yvsimSourceText ?
+        { anchor: selectionAnchor, focus: selectionFocus } : null;
+      YvsimWebGLInput.suppressDomEvents = true;
+      try {
+        if (element.value !== value) {
+          element.value = value;
+        }
+        var currentSelection = YvsimWebGLInput.getSelection(element);
+        if (currentSelection.anchor !== selectionAnchor ||
+            currentSelection.focus !== selectionFocus) {
+          YvsimWebGLInput.setSelection(element, selectionAnchor, selectionFocus);
+        }
+      } finally {
+        YvsimWebGLInput.suppressDomEvents = false;
+      }
+      if (!element.yvsimEditing) YvsimWebGLInput.rememberEdit(element, false);
     },
 
     endTextInput: function () {
@@ -1444,14 +2049,14 @@ var YvsimWebGLInputLibrary = {
       YvsimWebGLInput.lineBreakHandledOnKeyDown = false;
       YvsimWebGLInput.isComposing = false;
       YvsimWebGLInput.compositionElement = null;
+      YvsimWebGLInput.compositionUpdate = null;
       YvsimWebGLInput.compositionStartValue = '';
       YvsimWebGLInput.compositionStartAnchor = 0;
       YvsimWebGLInput.compositionStartFocus = 0;
       YvsimWebGLInput.inputMutationSerial = 0;
       YvsimWebGLInput.suppressedNavigationKeys = {};
       if (element) {
-        element.blur();
-        element.style.display = 'none';
+        YvsimWebGLInput.parkTextElement(element);
       }
     },
 
@@ -1459,18 +2064,19 @@ var YvsimWebGLInputLibrary = {
       var key = '$' + ownerId;
       var pair = YvsimWebGLInput.textInputOwners[key];
       if (!pair) return;
-      if (YvsimWebGLInput.activeTextElement === pair.single ||
-          YvsimWebGLInput.activeTextElement === pair.multi) YvsimWebGLInput.endTextInput();
-      var elements = [pair.single, pair.multi];
-      for (var i = 0; i < elements.length; i += 1) {
-        elements[i].yvsimManagedTextInput = false;
-        if (elements[i].parentNode) elements[i].parentNode.removeChild(elements[i]);
-      }
+      // Retire this pair before blur so a reentrant begin creates a new pair.
       delete YvsimWebGLInput.textInputOwners[key];
+      pair.single.yvsimHistory = pair.multi.yvsimHistory = null;
+      pair.single.yvsimManagedTextInput = pair.multi.yvsimManagedTextInput = false;
       if (YvsimWebGLInput.textInputOwnerId === ownerId) {
         YvsimWebGLInput.singleLineInput = null;
         YvsimWebGLInput.multiLineInput = null;
+        YvsimWebGLInput.textInputIsPassword = false;
       }
+      if (YvsimWebGLInput.activeTextElement === pair.single ||
+          YvsimWebGLInput.activeTextElement === pair.multi) YvsimWebGLInput.endTextInput();
+      if (pair.single.parentNode) pair.single.parentNode.removeChild(pair.single);
+      if (pair.multi.parentNode) pair.multi.parentNode.removeChild(pair.multi);
     },
 
     removeTextElements: function () {
@@ -1480,27 +2086,54 @@ var YvsimWebGLInputLibrary = {
         YvsimWebGLInput.releaseTextInputOwner(Number(keys[i].substring(1)));
       }
       YvsimWebGLInput.textInputOwnerId = 0;
+      YvsimWebGLInput.textInputIsPassword = false;
       YvsimWebGLInput.singleLineInput = null;
       YvsimWebGLInput.multiLineInput = null;
     },
 
-    removeHandlers: function () {
-      if (YvsimWebGLInput.pasteHandler) {
+    unregisterCallbacks: function () {
+      if (YvsimWebGLInput.unregistering) return;
+      YvsimWebGLInput.unregistering = true;
+      try {
+        YvsimWebGLInput.removeTextElements();
+        // Remove listeners last, including registrations from synchronous blur.
+        YvsimWebGLInput.removeHandlers();
+      } finally {
+        YvsimWebGLInput.unregistering = false;
+      }
+      var host = YvsimWebGLInput.textHost;
+      if (host && host.parentNode) host.parentNode.removeChild(host);
+      YvsimWebGLInput.textHost = null;
+      YvsimWebGLInput.mountedTextHost = null;
+      YvsimWebGLInput.pasteCallback = 0;
+      YvsimWebGLInput.copyCallback = 0;
+      YvsimWebGLInput.textInputCallback = 0;
+      YvsimWebGLInput.navigationCallback = 0;
+      YvsimWebGLInput.enterKeyCallback = 0;
+      YvsimWebGLInput.pointerReleaseCallback = 0;
+      YvsimWebGLInput.pointerCancelCallback = 0;
+      YvsimWebGLInput.pointerDownCallback = 0;
+      YvsimWebGLInput.copyText = '';
+      YvsimWebGLInput.copyTextReady = false;
+    },
+
+    removeHandlers: function (keepClipboard) {
+      if (!keepClipboard && YvsimWebGLInput.pasteHandler) {
         document.removeEventListener('paste', YvsimWebGLInput.pasteHandler, true);
         YvsimWebGLInput.pasteHandler = null;
       }
 
-      if (YvsimWebGLInput.copyHandler) {
+      if (!keepClipboard && YvsimWebGLInput.copyHandler) {
         document.removeEventListener('copy', YvsimWebGLInput.copyHandler, true);
         YvsimWebGLInput.copyHandler = null;
       }
 
-      if (YvsimWebGLInput.keyHandler) {
+      if (!keepClipboard && YvsimWebGLInput.keyHandler) {
         window.removeEventListener('keydown', YvsimWebGLInput.keyHandler, true);
         YvsimWebGLInput.keyHandler = null;
       }
 
-      var canvas = YvsimWebGLInput.getCanvas();
+      var canvas = YvsimWebGLInput.listenerCanvas;
       if (canvas && YvsimWebGLInput.canvasPointerDownHandler) {
         canvas.removeEventListener('pointerdown', YvsimWebGLInput.canvasPointerDownHandler, true);
         canvas.removeEventListener('mousedown', YvsimWebGLInput.canvasPointerDownHandler, true);
@@ -1550,6 +2183,7 @@ var YvsimWebGLInputLibrary = {
       }
 
       YvsimWebGLInput.restoreCanvasFullscreenRedirect();
+      YvsimWebGLInput.listenerCanvas = null;
     },
 
     isUnityCanvasTarget: function (event) {
@@ -1558,7 +2192,8 @@ var YvsimWebGLInputLibrary = {
     },
 
     handleKeyDown: function (event) {
-      if (YvsimWebGLInput.isManagedTextElement(event.target)) {
+      if (YvsimWebGLInput.isManagedTextElement(event.target) ||
+          YvsimWebGLInput.isCompositionEvent(event)) {
         return;
       }
 
@@ -1568,9 +2203,18 @@ var YvsimWebGLInputLibrary = {
       }
 
       var key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+      if (YvsimWebGLInput.applyHistory(YvsimWebGLInput.activeTextElement, event,
+          YvsimWebGLInput.historyCommand(event))) return;
       if (key === 'c' || key === 'v') {
         event.stopImmediatePropagation();
       }
+    },
+
+    flushCanvasClipboardKey: function () {
+      var element = YvsimWebGLInput.activeTextElement;
+      // A value-changed listener may have replaced or ended the input session.
+      return !element || !element.yvsimPendingKey ||
+        YvsimWebGLInput.flushPendingKey(element, YvsimWebGLInput.textInputSessionId);
     },
 
     handlePaste: function (event) {
@@ -1585,13 +2229,15 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
+      if (!YvsimWebGLInput.flushCanvasClipboardKey()) return;
+
       var clipboardData = event.clipboardData || window.clipboardData;
       if (!clipboardData) {
         return;
       }
 
       var value = clipboardData.getData('text/plain');
-      if (typeof value !== 'string') {
+      if (typeof value !== 'string' || value.length === 0) {
         return;
       }
 
@@ -1612,7 +2258,7 @@ var YvsimWebGLInputLibrary = {
           HEAPU8.set(bytes, pointer);
         }
 
-        handled = dynCall('iii', YvsimWebGLInput.pasteCallback, [
+        handled = YvsimWebGLInput.callEdit(YvsimWebGLInput.activeTextElement, 'iii', YvsimWebGLInput.pasteCallback, [
           pointer,
           bytes.length
         ]);
@@ -1637,6 +2283,8 @@ var YvsimWebGLInputLibrary = {
         return;
       }
 
+      if (!YvsimWebGLInput.flushCanvasClipboardKey()) return;
+
       YvsimWebGLInput.copyText = '';
       YvsimWebGLInput.copyTextReady = false;
       var handled = dynCall('i', YvsimWebGLInput.copyCallback, []);
@@ -1649,9 +2297,29 @@ var YvsimWebGLInputLibrary = {
       event.stopImmediatePropagation();
     },
 
+    scheduleFocusRecovery: function (layout, unlock) {
+      // A delayed resize/fullscreen task may outlive the player that queued it.
+      var handler = YvsimWebGLInput.windowFocusHandler;
+      var session = YvsimWebGLInput.textInputSessionId;
+      var recover = function () {
+        if (handler !== YvsimWebGLInput.windowFocusHandler ||
+            session !== YvsimWebGLInput.textInputSessionId) return;
+        if (layout) YvsimWebGLInput.maintainFullscreenCanvasStyle();
+        if (unlock) YvsimWebGLInput.exitPointerLockForTextInput();
+        YvsimWebGLInput.mountTextElements();
+        YvsimWebGLInput.focusActiveTextElement();
+      };
+      window.setTimeout(recover, 0);
+      if (layout) window.setTimeout(recover, 150);
+    },
+
     installCanvasAndFullscreenHandlers: function () {
-      YvsimWebGLInput.installCanvasFullscreenRedirect();
       var canvas = YvsimWebGLInput.getCanvas();
+      if (YvsimWebGLInput.listenerCanvas && YvsimWebGLInput.listenerCanvas !== canvas) {
+        YvsimWebGLInput.removeHandlers(true);
+      }
+      YvsimWebGLInput.listenerCanvas = canvas;
+      YvsimWebGLInput.installCanvasFullscreenRedirect();
       if (canvas && !YvsimWebGLInput.canvasPointerDownHandler) {
         YvsimWebGLInput.canvasPointerDownHandler = function (event) {
           YvsimWebGLInput.beginCanvasPointerInteraction(event);
@@ -1668,8 +2336,7 @@ var YvsimWebGLInputLibrary = {
           }
 
           if (YvsimWebGLInput.isCanvasPointerCancelEvent(event)) {
-            var cancelRecoveryScheduled = YvsimWebGLInput.notifyCanvasPointerCancel();
-            YvsimWebGLInput.finishCanvasPointerInteraction(cancelRecoveryScheduled);
+            YvsimWebGLInput.terminateCancelledGesture(false);
             return;
           }
 
@@ -1688,16 +2355,11 @@ var YvsimWebGLInputLibrary = {
         YvsimWebGLInput.windowBlurHandler = function (event) {
           // This capture listener also sees blur events from the hidden text
           // element and Canvas. Only a real window blur ends the pointer session.
-          if (event && event.target !== window) {
+          if ((event && event.target !== window) || YvsimWebGLInput.canvasPointerReleasePending) {
             return;
           }
 
-          var cancelRecoveryScheduled = YvsimWebGLInput.notifyCanvasPointerCancel();
-          if (cancelRecoveryScheduled) {
-            YvsimWebGLInput.finishCanvasPointerInteraction(true);
-          } else {
-            YvsimWebGLInput.cancelCanvasPointerInteraction();
-          }
+          YvsimWebGLInput.terminateCancelledGesture(true);
         };
         window.addEventListener('blur', YvsimWebGLInput.windowBlurHandler, true);
       }
@@ -1712,18 +2374,7 @@ var YvsimWebGLInputLibrary = {
           YvsimWebGLInput.maintainFullscreenCanvasStyle();
           YvsimWebGLInput.exitPointerLockForTextInput();
           YvsimWebGLInput.mountTextElements();
-          window.setTimeout(function () {
-            YvsimWebGLInput.maintainFullscreenCanvasStyle();
-            YvsimWebGLInput.exitPointerLockForTextInput();
-            YvsimWebGLInput.mountTextElements();
-            YvsimWebGLInput.focusActiveTextElement();
-          }, 0);
-          window.setTimeout(function () {
-            YvsimWebGLInput.maintainFullscreenCanvasStyle();
-            YvsimWebGLInput.exitPointerLockForTextInput();
-            YvsimWebGLInput.mountTextElements();
-            YvsimWebGLInput.focusActiveTextElement();
-          }, 150);
+          YvsimWebGLInput.scheduleFocusRecovery(true, true);
         };
         document.addEventListener('fullscreenchange', YvsimWebGLInput.fullscreenHandler, false);
         document.addEventListener('mozfullscreenchange', YvsimWebGLInput.fullscreenHandler, false);
@@ -1738,10 +2389,7 @@ var YvsimWebGLInputLibrary = {
           }
 
           YvsimWebGLInput.exitPointerLockForTextInput();
-          window.setTimeout(function () {
-            YvsimWebGLInput.mountTextElements();
-            YvsimWebGLInput.focusActiveTextElement();
-          }, 0);
+          YvsimWebGLInput.scheduleFocusRecovery(false, false);
         };
         document.addEventListener('pointerlockchange', YvsimWebGLInput.pointerLockHandler, false);
         document.addEventListener('mozpointerlockchange', YvsimWebGLInput.pointerLockHandler, false);
@@ -1750,16 +2398,7 @@ var YvsimWebGLInputLibrary = {
 
       if (!YvsimWebGLInput.resizeHandler) {
         YvsimWebGLInput.resizeHandler = function () {
-          window.setTimeout(function () {
-            YvsimWebGLInput.maintainFullscreenCanvasStyle();
-            YvsimWebGLInput.mountTextElements();
-            YvsimWebGLInput.focusActiveTextElement();
-          }, 0);
-          window.setTimeout(function () {
-            YvsimWebGLInput.maintainFullscreenCanvasStyle();
-            YvsimWebGLInput.mountTextElements();
-            YvsimWebGLInput.focusActiveTextElement();
-          }, 150);
+          YvsimWebGLInput.scheduleFocusRecovery(true, false);
         };
         window.addEventListener('resize', YvsimWebGLInput.resizeHandler, false);
         window.addEventListener('orientationchange', YvsimWebGLInput.resizeHandler, false);
@@ -1767,10 +2406,7 @@ var YvsimWebGLInputLibrary = {
 
       if (!YvsimWebGLInput.windowFocusHandler) {
         YvsimWebGLInput.windowFocusHandler = function () {
-          window.setTimeout(function () {
-            YvsimWebGLInput.mountTextElements();
-            YvsimWebGLInput.focusActiveTextElement();
-          }, 0);
+          YvsimWebGLInput.scheduleFocusRecovery(false, false);
         };
         window.addEventListener('focus', YvsimWebGLInput.windowFocusHandler, false);
       }
@@ -1779,22 +2415,26 @@ var YvsimWebGLInputLibrary = {
 
   YvsimWebGLInput_RegisterClipboardCallbacks__deps: ['$YvsimWebGLInput'],
   YvsimWebGLInput_RegisterClipboardCallbacks: function (pasteCallback, copyCallback) {
-    YvsimWebGLInput.removeHandlers();
+    YvsimWebGLInput.installCanvasAndFullscreenHandlers();
+    // Some hosts unload a Player via Quit() without running managed OnDestroy.
+    if (typeof Module !== 'undefined' && Array.isArray(Module.deinitializers) &&
+        Module.deinitializers.indexOf(YvsimWebGLInput.unregisterCallbacks) === -1) {
+      Module.deinitializers.push(YvsimWebGLInput.unregisterCallbacks);
+    }
     YvsimWebGLInput.pasteCallback = pasteCallback;
     YvsimWebGLInput.copyCallback = copyCallback;
+    if (YvsimWebGLInput.pasteHandler) return;
     YvsimWebGLInput.pasteHandler = YvsimWebGLInput.handlePaste;
     YvsimWebGLInput.copyHandler = YvsimWebGLInput.handleCopy;
     YvsimWebGLInput.keyHandler = YvsimWebGLInput.handleKeyDown;
     document.addEventListener('paste', YvsimWebGLInput.pasteHandler, true);
     document.addEventListener('copy', YvsimWebGLInput.copyHandler, true);
     window.addEventListener('keydown', YvsimWebGLInput.keyHandler, true);
-    YvsimWebGLInput.installCanvasAndFullscreenHandlers();
   },
 
   YvsimWebGLInput_RegisterTextInputCallback__deps: ['$YvsimWebGLInput'],
   YvsimWebGLInput_RegisterTextInputCallback: function (callback) {
     YvsimWebGLInput.textInputCallback = callback;
-    YvsimWebGLInput.ensureTextElements();
     YvsimWebGLInput.installCanvasAndFullscreenHandlers();
   },
 
@@ -1826,18 +2466,7 @@ var YvsimWebGLInputLibrary = {
 
   YvsimWebGLInput_UnregisterCallbacks__deps: ['$YvsimWebGLInput'],
   YvsimWebGLInput_UnregisterCallbacks: function () {
-    YvsimWebGLInput.removeHandlers();
-    YvsimWebGLInput.removeTextElements();
-    YvsimWebGLInput.pasteCallback = 0;
-    YvsimWebGLInput.copyCallback = 0;
-    YvsimWebGLInput.textInputCallback = 0;
-    YvsimWebGLInput.navigationCallback = 0;
-    YvsimWebGLInput.enterKeyCallback = 0;
-    YvsimWebGLInput.pointerReleaseCallback = 0;
-    YvsimWebGLInput.pointerCancelCallback = 0;
-    YvsimWebGLInput.pointerDownCallback = 0;
-    YvsimWebGLInput.copyText = '';
-    YvsimWebGLInput.copyTextReady = false;
+    YvsimWebGLInput.unregisterCallbacks();
   },
 
   YvsimWebGLInput_SetCopyText__deps: ['$YvsimWebGLInput'],
@@ -1848,10 +2477,37 @@ var YvsimWebGLInputLibrary = {
 
   YvsimWebGLInput_SetTextInputOwner__deps: ['$YvsimWebGLInput'],
   YvsimWebGLInput_SetTextInputOwner: function (ownerId) {
+    // BeginTextInput parks the previous owner inside its guarded session.
     if (YvsimWebGLInput.textInputOwnerId !== ownerId) {
-      YvsimWebGLInput.endTextInput();
-      YvsimWebGLInput.textInputOwnerId = ownerId;
+      YvsimWebGLInput.textInputIsPassword = false;
     }
+    YvsimWebGLInput.textInputOwnerId = ownerId;
+  },
+
+  YvsimWebGLInput_SetTextInputPassword__deps: ['$YvsimWebGLInput'],
+  YvsimWebGLInput_SetTextInputPassword: function (isPassword) {
+    YvsimWebGLInput.textInputIsPassword = !!isPassword;
+  },
+
+  YvsimWebGLInput_SyncParkedTextInput__deps: ['$YvsimWebGLInput'],
+  YvsimWebGLInput_SyncParkedTextInput: function (
+    ownerId,
+    utf8Bytes,
+    byteLength,
+    selectionAnchor,
+    selectionFocus,
+    lineMode,
+    isPassword
+  ) {
+    YvsimWebGLInput.syncParkedTextInput(
+      ownerId,
+      utf8Bytes,
+      byteLength,
+      selectionAnchor,
+      selectionFocus,
+      lineMode,
+      isPassword
+    );
   },
 
   YvsimWebGLInput_ReleaseTextInputOwner__deps: ['$YvsimWebGLInput'],
@@ -1933,7 +2589,7 @@ var YvsimWebGLInputLibrary = {
   YvsimWebGLInput_EnsureTextInputFocus: function () {
     YvsimWebGLInput.maintainFullscreenCanvasStyle();
     YvsimWebGLInput.exitPointerLockForTextInput();
-    YvsimWebGLInput.mountTextElements();
+    YvsimWebGLInput.mountTextElements(true);
     if (document.activeElement !== YvsimWebGLInput.activeTextElement) {
       YvsimWebGLInput.focusActiveTextElement();
     }

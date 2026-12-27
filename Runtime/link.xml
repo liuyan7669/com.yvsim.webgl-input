@@ -4,6 +4,7 @@
     <type fullname="UnityEngine.WebGLInput" preserve="all" />
   </assembly>
   <assembly fullname="UnityEngine.UI" ignoreIfMissing="1">
+    <type fullname="UnityEngine.UI.Selectable" preserve="all" />
     <type fullname="UnityEngine.UI.InputField" preserve="all" />
     <type fullname="UnityEngine.EventSystems.EventSystem" preserve="all" />
     <type fullname="UnityEngine.EventSystems.PointerEventData" preserve="all" />
@@ -15,6 +16,9 @@
     <type fullname="UnityEngine.EventSystems.IEndDragHandler" preserve="all" />
   </assembly>
   <assembly fullname="Unity.TextMeshPro" ignoreIfMissing="1">
+    <type fullname="TMPro.TMP_InputValidator" preserve="all" />
     <type fullname="TMPro.TMP_InputField" preserve="all" />
+    <type fullname="TMPro.TMP_Text" preserve="all" />
+    <type fullname="TMPro.TMP_TextInfo" preserve="all" />
   </assembly>
 </linker>
